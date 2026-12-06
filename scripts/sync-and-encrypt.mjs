@@ -29,6 +29,7 @@ const STOCK_NAME_TO_CODE = {
   '主動野村台灣50': '00985A',
   '台積電': '2330',
   '敦陽科': '2480',
+  '元大台灣高息低波': '00713',
 };
 
 async function fetchBulkMarketQuotes(holdingNames) {
@@ -264,6 +265,7 @@ function findHeaderIndex(headers, candidates, fallbackIdx) {
 function inferAccount(fileName, explicitAccount) {
   if (explicitAccount && explicitAccount.trim()) return explicitAccount.trim();
   if (/鉅亨|基金|anue/i.test(fileName || '')) return '鉅亨買基金';
+  if (/元大|yuanta/i.test(fileName || '')) return '元大證券';
   return '證券台股';
 }
 
