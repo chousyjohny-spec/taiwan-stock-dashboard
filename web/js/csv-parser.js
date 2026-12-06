@@ -127,6 +127,12 @@ function findHeaderIndex(headers, candidates, fallbackIdx) {
   return fallbackIdx;
 }
 
+function inferAccount(fileName, explicitAccount) {
+  if (explicitAccount && explicitAccount.trim()) return explicitAccount.trim();
+  if (/鉅亨|基金|anue/i.test(fileName || '')) return '鉅亨買基金';
+  return '證券台股';
+}
+
 export function parseBrokerCsvText(csvText, fileName, lastModifiedMs) {
   const grid = parseCsvGrid(csvText);
   if (grid.length < 2) {
@@ -152,6 +158,7 @@ export function parseBrokerCsvText(csvText, fileName, lastModifiedMs) {
     estPnL: findHeaderIndex(headers, ['預估損益', '未實現損益', '損益'], 8),
     returnRate: findHeaderIndex(headers, ['報酬率', '獲利率', '損益率'], 9),
     currency: findHeaderIndex(headers, ['幣別'], 10),
+    account: findHeaderIndex(headers, ['帳戶別', '帳戶', '券商'], -1),
   };
 
   const holdings = [];
@@ -190,6 +197,7 @@ export function parseBrokerCsvText(csvText, fileName, lastModifiedMs) {
       returnRate = Number(((estPnL / cost) * 100).toFixed(2));
     }
 
+    const explicitAcct = col.account !== -1 && col.account < r.length ? r[col.account] : '';
     holdings.push({
       name,
       shares,
@@ -202,6 +210,7 @@ export function parseBrokerCsvText(csvText, fileName, lastModifiedMs) {
       estPnL,
       returnRate,
       currency: (r[col.currency] || '台幣').trim(),
+      account: inferAccount(fileName, explicitAcct),
     });
   }
 
@@ -217,10 +226,12 @@ export function parseBrokerCsvText(csvText, fileName, lastModifiedMs) {
     (totalCost > 0 ? Number(((totalPnL / totalCost) * 100).toFixed(2)) : 0);
 
   const { iso, label } = extractSnapshotTime(fileName, lastModifiedMs);
+  const account = holdings[0]?.account || inferAccount(fileName, '');
 
   return {
     id: fileName,
     fileName,
+    account,
     snapshotTime: iso,
     dateLabel: label,
     holdings,
