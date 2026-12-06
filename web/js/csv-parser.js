@@ -131,6 +131,7 @@ function inferAccount(fileName, explicitAccount) {
   if (explicitAccount && explicitAccount.trim()) return explicitAccount.trim();
   if (/鉅亨|基金|anue/i.test(fileName || '')) return '鉅亨買基金';
   if (/元大|yuanta/i.test(fileName || '')) return '元大證券';
+  if (/凱基|kgi/i.test(fileName || '')) return '凱基證券';
   return '證券台股';
 }
 
