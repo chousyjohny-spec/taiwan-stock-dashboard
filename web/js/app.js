@@ -131,11 +131,96 @@ function isTaiwanTradingHours() {
   return mins >= 8 * 60 + 55 && mins <= 13 * 60 + 40;
 }
 
+function resolveStockCode(holding) {
+  if (!holding) return '';
+  if (holding.code && String(holding.code).trim()) return String(holding.code).trim();
+  if (STOCK_NAME_TO_CODE[holding.name]) return STOCK_NAME_TO_CODE[holding.name];
+  if (state.liveQuotes[holding.name]?.code) return state.liveQuotes[holding.name].code;
+  return '';
+}
+
 function lookupQuoteForHolding(holding) {
-  const code = STOCK_NAME_TO_CODE[holding.name];
+  const code = resolveStockCode(holding);
   if (code && state.liveQuotes[code]) return state.liveQuotes[code];
   if (state.liveQuotes[holding.name]) return state.liveQuotes[holding.name];
   return null;
+}
+
+function aggregateHoldings(holdings) {
+  const map = new Map();
+  for (const h of holdings || []) {
+    const code = resolveStockCode(h);
+    const key = code || h.name;
+    let grp = map.get(key);
+    if (!grp) {
+      grp = {
+        ...h,
+        code,
+        accounts: [],
+        lotCount: 0,
+        shares: 0,
+        marketValue: 0,
+        cost: 0,
+        estPnL: 0,
+        totalPnL: 0,
+        annualDividend: 0,
+        _refPrice: Number(h.marketPrice) || 0,
+        _maxValForPrice: -1,
+      };
+      map.set(key, grp);
+    }
+    const acct = h.account || '證券台股';
+    if (!grp.accounts.includes(acct)) grp.accounts.push(acct);
+    grp.lotCount += 1;
+    grp.shares += Number(h.shares) || 0;
+    grp.marketValue += Number(h.marketValue) || 0;
+    grp.cost += Number(h.cost) || 0;
+    grp.estPnL += Number(h.estPnL) || 0;
+    grp.totalPnL += Number(h.totalPnL ?? h.estPnL) || 0;
+    grp.annualDividend += Number(h.annualDividend) || 0;
+
+    if ((Number(h.marketValue) || 0) >= grp._maxValForPrice && Number(h.marketPrice) > 0) {
+      grp._maxValForPrice = Number(h.marketValue) || 0;
+      grp._refPrice = Number(h.marketPrice);
+      if (h.quoteSource) grp.quoteSource = h.quoteSource;
+      if (h.dayChangePct !== undefined && h.dayChangePct !== null) grp.dayChangePct = h.dayChangePct;
+    }
+    if (!grp.dps && h.dps > 0) {
+      grp.dps = h.dps;
+      grp.freqLabel = h.freqLabel;
+      grp.divDetailText = h.divDetailText;
+    }
+  }
+
+  return Array.from(map.values()).map((g) => {
+    const returnRate = g.cost > 0 ? Number(((g.estPnL / g.cost) * 100).toFixed(2)) : 0;
+    const avgPrice = g.shares > 0 ? g.cost / g.shares : g.avgPrice;
+    const marketPrice = g._refPrice || (g.shares > 0 ? g.marketValue / g.shares : 0);
+    const yieldOnMarket = g.marketValue > 0 ? Number(((g.annualDividend / g.marketValue) * 100).toFixed(2)) : 0;
+    const yieldOnCost = g.cost > 0 ? Number(((g.annualDividend / g.cost) * 100).toFixed(2)) : 0;
+    return {
+      ...g,
+      account: g.accounts.join(' + '),
+      avgPrice,
+      marketPrice,
+      returnRate,
+      yieldOnMarket,
+      yieldOnCost,
+    };
+  });
+}
+
+function renderCodeCell(code) {
+  return code
+    ? `<span class="code-badge">${esc(code)}</span>`
+    : `<span class="code-empty">-</span>`;
+}
+
+function renderAccountBadges(h) {
+  const list = Array.isArray(h.accounts) && h.accounts.length > 0
+    ? h.accounts
+    : [h.account || '證券台股'];
+  return `<div class="acct-badges">${list.map((a) => `<span class="badge badge-hold">${esc(a)}</span>`).join('')}</div>`;
 }
 
 function inferAccount(snap) {
@@ -162,7 +247,11 @@ function getAccountScopedSnapshots() {
       return {
         ...s,
         account: acct,
-        holdings: (s.holdings || []).map((h) => ({ ...h, account: h.account || acct })),
+        holdings: (s.holdings || []).map((h) => ({
+          ...h,
+          account: h.account || acct,
+          code: resolveStockCode(h),
+        })),
       };
     });
 
@@ -217,9 +306,9 @@ function applyLiveQuotesToSnapshot(snap, isLatestFlag) {
 
   let matched = 0;
   const updatedHoldings = snap.holdings.map((h) => {
-    const code = STOCK_NAME_TO_CODE[h.name];
+    const code = resolveStockCode(h);
     const q = lookupQuoteForHolding(h);
-    let nextH = { ...h, dayChangePct: null };
+    let nextH = { ...h, code, dayChangePct: null };
 
     if (useLive && q && q.price > 0) {
       matched++;
@@ -638,6 +727,7 @@ function renderKpis(snap) {
     portfolioYieldCost = 0,
   } = snap.summary;
   const holdings = snap.holdings;
+  const aggregated = aggregateHoldings(holdings);
 
   $('kpi-market-value').textContent = fmtMoney(totalMarketValue);
   $('kpi-market-sub').textContent = snap.isLiveApplied
@@ -645,7 +735,9 @@ function renderKpis(snap) {
     : `📄 CSV 快照時間：${snap.dateLabel}`;
 
   $('kpi-cost').textContent = fmtMoney(totalCost);
-  $('kpi-cost-sub').textContent = `共 ${holdings.length} 檔持股部位`;
+  $('kpi-cost-sub').textContent = aggregated.length === holdings.length
+    ? `共 ${aggregated.length} 檔持股部位`
+    : `共 ${aggregated.length} 檔標的（合計 ${holdings.length} 筆帳戶部位）`;
 
   const pnlEl = $('kpi-pnl');
   pnlEl.textContent = fmtMoney(totalPnL, true);
@@ -661,16 +753,16 @@ function renderKpis(snap) {
   const monthlyAvg = Math.round(totalAnnualDividend / 12);
   $('kpi-dividend-sub').textContent = `現值殖利率 ${portfolioYieldMarket.toFixed(2)}%｜月均 ${fmtMoney(monthlyAvg)}（成本 ${portfolioYieldCost.toFixed(2)}%）`;
 
-  const wins = holdings.filter((h) => h.estPnL > 0).length;
-  const losses = holdings.filter((h) => h.estPnL < 0).length;
+  const wins = aggregated.filter((h) => h.estPnL > 0).length;
+  const losses = aggregated.filter((h) => h.estPnL < 0).length;
   $('kpi-winloss').textContent = `${wins} 勝 / ${losses} 負`;
 
-  const best = [...holdings].sort((a, b) => b.estPnL - a.estPnL)[0];
+  const best = [...aggregated].sort((a, b) => b.estPnL - a.estPnL)[0];
   $('kpi-best').textContent = best
     ? `最佳：${best.name} (${fmtMoney(best.estPnL, true)})`
     : '-';
 
-  const top = [...holdings].sort((a, b) => b.marketValue - a.marketValue)[0];
+  const top = [...aggregated].sort((a, b) => b.marketValue - a.marketValue)[0];
   $('kpi-top-name').textContent = top ? top.name : '-';
   const topPct = top && totalMarketValue > 0 ? (top.marketValue / totalMarketValue) * 100 : 0;
   $('kpi-top-share').textContent = top ? `佔比 ${topPct.toFixed(2)}% (${fmtMoney(top.marketValue)})` : '-';
@@ -678,12 +770,13 @@ function renderKpis(snap) {
 
 function renderOverviewTab(snap) {
   const effectiveSnaps = getEffectiveSnapshots();
-  renderAllocationChart($('chart-allocation'), snap.holdings, state.privacyMask);
-  renderPerformanceBarChart($('chart-bar'), snap.holdings, state.barMode, state.privacyMask);
+  const aggregated = aggregateHoldings(snap.holdings);
+  renderAllocationChart($('chart-allocation'), aggregated, state.privacyMask);
+  renderPerformanceBarChart($('chart-bar'), aggregated, state.barMode, state.privacyMask);
   renderHistoryChart($('chart-history'), effectiveSnaps, state.lineMode, state.privacyMask);
 
-  const totalVal = snap.summary.totalMarketValue || snap.holdings.reduce((s, h) => s + h.marketValue, 0);
-  const sorted = [...snap.holdings].sort((a, b) => b.marketValue - a.marketValue);
+  const totalVal = snap.summary.totalMarketValue || aggregated.reduce((s, h) => s + h.marketValue, 0);
+  const sorted = [...aggregated].sort((a, b) => b.marketValue - a.marketValue);
   const tbody = $('overview-quick-table').querySelector('tbody');
   tbody.innerHTML = sorted.map((h) => {
     const weight = totalVal > 0 ? (h.marketValue / totalVal) * 100 : 0;
@@ -693,8 +786,9 @@ function renderOverviewTab(snap) {
       : '';
     return `
       <tr>
+        <td class="tabular">${renderCodeCell(h.code)}</td>
         <td><strong>${esc(h.name)}</strong></td>
-        <td><span class="badge badge-hold">${esc(h.account || '證券台股')}</span></td>
+        <td>${renderAccountBadges(h)}</td>
         <td class="num">${fmtShares(h.shares)}</td>
         <td class="num">${fmtNum(h.marketPrice, 2)}${chgHtml}</td>
         <td class="num">${fmtMoney(h.marketValue)}</td>
@@ -714,12 +808,14 @@ function renderHoldingsTab(snap) {
 
   let list = snap.holdings.map((h) => ({
     ...h,
+    code: resolveStockCode(h),
     weight: totalVal > 0 ? (h.marketValue / totalVal) * 100 : 0,
   }));
 
   if (query) {
     list = list.filter(
       (h) =>
+        (h.code || '').toLowerCase().includes(query) ||
         h.name.toLowerCase().includes(query) ||
         h.tradeType.toLowerCase().includes(query) ||
         (h.account || '').toLowerCase().includes(query)
@@ -765,6 +861,7 @@ function renderHoldingsTab(snap) {
       : `<span class="${pillCls}">${esc(h.freqLabel)}</span>`;
     return `
       <tr>
+        <td class="tabular">${renderCodeCell(h.code)}</td>
         <td><strong>${esc(h.name)}</strong></td>
         <td><span class="badge badge-hold">${esc(h.account || '證券台股')}</span></td>
         <td class="num">${fmtShares(h.shares)}</td>
@@ -795,6 +892,7 @@ function renderHoldingsTab(snap) {
   $('holdings-detail-table').querySelector('tfoot').innerHTML = `
     <tr>
       <td>篩選合計</td>
+      <td>-</td>
       <td>-</td>
       <td class="num">-</td>
       <td>-</td>
@@ -830,14 +928,17 @@ function renderDiffTab() {
   $('diff-table-wrap').classList.remove('hidden');
   $('diff-period-label').textContent = `前期：${prev.dateLabel}  →  本期：${curr.dateLabel}`;
 
-  const prevMap = new Map(prev.holdings.map((h) => [h.name, h]));
-  const currMap = new Map(curr.holdings.map((h) => [h.name, h]));
+  const prevAgg = aggregateHoldings(prev.holdings);
+  const currAgg = aggregateHoldings(curr.holdings);
+  const prevMap = new Map(prevAgg.map((h) => [h.name, h]));
+  const currMap = new Map(currAgg.map((h) => [h.name, h]));
   const allNames = Array.from(new Set([...currMap.keys(), ...prevMap.keys()]));
 
   const counts = { new: 0, add: 0, reduce: 0, exit: 0, hold: 0 };
   const rows = allNames.map((name) => {
     const p = prevMap.get(name);
     const c = currMap.get(name);
+    const code = (c && c.code) || (p && p.code) || resolveStockCode({ name });
     const pShares = p ? p.shares : 0;
     const cShares = c ? c.shares : 0;
     const dShares = cShares - pShares;
@@ -859,7 +960,7 @@ function renderDiffTab() {
     }
     counts[statusKey]++;
 
-    return { name, statusKey, statusLabel, badgeCls, pShares, cShares, dShares, dVal, dPnL };
+    return { name, code, statusKey, statusLabel, badgeCls, pShares, cShares, dShares, dVal, dPnL };
   });
 
   const order = { new: 0, add: 1, reduce: 2, exit: 3, hold: 4 };
@@ -875,7 +976,7 @@ function renderDiffTab() {
 
   $('diff-table').querySelector('tbody').innerHTML = rows.map((r) => `
     <tr>
-      <td><strong>${esc(r.name)}</strong></td>
+      <td>${r.code ? `${renderCodeCell(r.code)} ` : ''}<strong>${esc(r.name)}</strong></td>
       <td><span class="badge ${r.badgeCls}">${r.statusLabel}</span></td>
       <td class="num">${fmtShares(r.pShares)}</td>
       <td class="num">${fmtShares(r.cShares)}</td>
@@ -899,18 +1000,24 @@ function renderStockHistoryTab() {
     state.selectedStock = names[0];
   }
 
+  const formatStockOptLabel = (n) => {
+    const code = STOCK_NAME_TO_CODE[n] || '';
+    return code ? `${code} ${n}` : n;
+  };
+
   const sel = $('stock-history-select');
-  sel.innerHTML = names.map((n) => `<option value="${esc(n)}" ${n === state.selectedStock ? 'selected' : ''}>${esc(n)}</option>`).join('');
+  sel.innerHTML = names.map((n) => `<option value="${esc(n)}" ${n === state.selectedStock ? 'selected' : ''}>${esc(formatStockOptLabel(n))}</option>`).join('');
 
   $('stock-chips').innerHTML = names.map((n) => `
-    <button type="button" class="chip-btn ${n === state.selectedStock ? 'active' : ''}" data-stock="${esc(n)}">${esc(n)}</button>
+    <button type="button" class="chip-btn ${n === state.selectedStock ? 'active' : ''}" data-stock="${esc(n)}">${esc(formatStockOptLabel(n))}</button>
   `).join('');
 
   const series = [];
   for (const s of effectiveSnaps) {
-    const found = s.holdings.find((h) => h.name === state.selectedStock);
-    if (found) {
-      series.push({ dateLabel: s.dateLabel, ...found });
+    const matches = s.holdings.filter((h) => h.name === state.selectedStock);
+    if (matches.length > 0) {
+      const summed = aggregateHoldings(matches)[0];
+      series.push({ dateLabel: s.dateLabel, ...summed });
     }
   }
 
