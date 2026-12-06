@@ -4,6 +4,9 @@ on:
   repository_dispatch:
     types: [csv_sync]
   workflow_dispatch:
+  schedule:
+    # 台灣時間週一至週五 14:15 自動抓取最新台股收盤價並更新加密快照
+    - cron: '15 6 * * 1-5'
   push:
     branches:
       - main
@@ -34,20 +37,20 @@ jobs:
           fetch-depth: 0
 
       - name: Setup Node.js
-        if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Sync & Encrypt CSV payload
-        if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
         env:
           DASHBOARD_PASSWORD: ${{ secrets.DASHBOARD_PASSWORD }}
           SYNC_WEBHOOK_URL: ${{ secrets.SYNC_WEBHOOK_URL }}
         run: node scripts/sync-and-encrypt.mjs
 
       - name: Commit encrypted portfolio data
-        if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
