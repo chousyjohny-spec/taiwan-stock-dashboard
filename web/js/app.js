@@ -11,6 +11,18 @@ import {
 const STORAGE_PWD_KEY = 'tw_portfolio_pwd_v1';
 const ENC_DATA_URL = './data/portfolio.enc.json';
 
+const STOCK_NAME_TO_CODE = {
+  '富邦台50': '006208',
+  '國泰永續高股息': '00878',
+  '群益台灣精選高息': '00919',
+  '復華S&P500成長': '00924',
+  '野村臺灣新科技50': '00935',
+  '主動統一台股增長': '00981A',
+  '主動野村台灣50': '00985A',
+  '台積電': '2330',
+  '敦陽科': '2480',
+};
+
 const state = {
   mode: 'locked', // 'locked' | 'cloud' | 'offline'
   password: '',
@@ -21,7 +33,13 @@ const state = {
   selectedIndex: 0,
   activeTab: 'overview',
   privacyMask: false,
-  barMode: 'pnl',       // 'pnl' | 'return'
+  priceMode: 'live',     // 'live' | 'csv'
+  autoQuoteEnabled: true,
+  liveQuotes: {},        // code or name -> { code, name, price, prevClose, changePct, time, isRealtime, source }
+  quotesUpdatedAt: null,
+  quotesSource: '',
+  quoteTimer: null,
+  barMode: 'pnl',        // 'pnl' | 'return'
   lineMode: 'valueCost', // 'valueCost' | 'pnl' | 'return'
   holdingsSearch: '',
   holdingsFilter: 'all', // 'all' | 'gain' | 'loss'
@@ -87,6 +105,86 @@ function hideBanner() {
   $('sync-banner').classList.add('hidden');
 }
 
+function isTaiwanTradingHours() {
+  const now = new Date();
+  const tw = new Date(now.getTime() + 8 * 3600 * 1000);
+  const day = tw.getUTCDay(); // 1-5 = Mon-Fri
+  if (day === 0 || day === 6) return false;
+  const mins = tw.getUTCHours() * 60 + tw.getUTCMinutes();
+  return mins >= 8 * 60 + 55 && mins <= 13 * 60 + 40;
+}
+
+function lookupQuoteForHolding(holding) {
+  const code = STOCK_NAME_TO_CODE[holding.name];
+  if (code && state.liveQuotes[code]) return state.liveQuotes[code];
+  if (state.liveQuotes[holding.name]) return state.liveQuotes[holding.name];
+  return null;
+}
+
+function applyLiveQuotesToSnapshot(snap) {
+  if (!snap) return null;
+  const isLatest = state.selectedIndex === state.snapshots.length - 1;
+  if (state.priceMode !== 'live' || !isLatest || Object.keys(state.liveQuotes).length === 0) {
+    return { ...snap, isLiveApplied: false };
+  }
+
+  let matched = 0;
+  const updatedHoldings = snap.holdings.map((h) => {
+    const q = lookupQuoteForHolding(h);
+    if (!q || !q.price || q.price <= 0) {
+      return { ...h, dayChangePct: null };
+    }
+    matched++;
+    const marketPrice = Number(q.price);
+    const marketValue = Math.round(h.shares * marketPrice);
+    const estPnL = marketValue - h.cost;
+    const returnRate = h.cost > 0 ? Number(((estPnL / h.cost) * 100).toFixed(2)) : 0;
+    return {
+      ...h,
+      marketPrice,
+      marketValue,
+      estPnL,
+      totalPnL: estPnL,
+      returnRate,
+      dayChangePct: q.changePct ?? null,
+      quoteSource: q.source || '',
+    };
+  });
+
+  if (matched === 0) {
+    return { ...snap, isLiveApplied: false };
+  }
+
+  const totalMarketValue = updatedHoldings.reduce((s, h) => s + h.marketValue, 0);
+  const totalCost = updatedHoldings.reduce((s, h) => s + h.cost, 0);
+  const totalPnL = totalMarketValue - totalCost;
+  const totalReturnRate = totalCost > 0 ? Number(((totalPnL / totalCost) * 100).toFixed(2)) : 0;
+
+  return {
+    ...snap,
+    isLiveApplied: true,
+    holdings: updatedHoldings,
+    summary: {
+      ...snap.summary,
+      totalMarketValue,
+      totalCost,
+      totalPnL,
+      totalReturnRate,
+    },
+  };
+}
+
+function getEffectiveSnapshots() {
+  return state.snapshots.map((s, idx) => {
+    if (idx !== state.snapshots.length - 1 || state.priceMode !== 'live') return s;
+    const prevSelected = state.selectedIndex;
+    state.selectedIndex = idx;
+    const res = applyLiveQuotesToSnapshot(s);
+    state.selectedIndex = prevSelected;
+    return res;
+  });
+}
+
 async function fetchEncryptedJson() {
   const resp = await fetch(`${ENC_DATA_URL}?t=${Date.now()}`, { cache: 'no-store' });
   if (!resp.ok) throw new Error(`讀取加密檔案失敗 (${resp.status})`);
@@ -134,6 +232,9 @@ async function attemptUnlock(password, remember) {
     state.updatedAt = decrypted.updatedAt || enc.updatedAt;
     state.syncWebhookUrl = decrypted.syncWebhookUrl || '';
     state.snapshots = decrypted.snapshots;
+    state.liveQuotes = decrypted.latestQuotes || {};
+    state.quotesUpdatedAt = decrypted.quotesUpdatedAt || null;
+    state.quotesSource = Object.keys(state.liveQuotes).length > 0 ? 'ENCRYPTED_CACHE' : '';
     state.selectedIndex = Math.max(0, state.snapshots.length - 1);
 
     if (remember) {
@@ -143,6 +244,10 @@ async function attemptUnlock(password, remember) {
     }
 
     enterDashboard();
+    if (state.syncWebhookUrl) {
+      refreshLiveQuotes(true);
+      startQuoteAutoRefresh();
+    }
   } catch (err) {
     errEl.textContent = err.message;
     errEl.classList.remove('hidden');
@@ -161,11 +266,14 @@ function enterDashboard() {
 
 function lockTerminal() {
   stopPolling();
+  stopQuoteAutoRefresh();
   destroyAllCharts();
   localStorage.removeItem(STORAGE_PWD_KEY);
   state.mode = 'locked';
   state.password = '';
   state.snapshots = [];
+  state.liveQuotes = {};
+  state.quotesUpdatedAt = null;
   state.syncWebhookUrl = '';
   $('password-input').value = '';
   $('remember-device').checked = false;
@@ -178,6 +286,69 @@ function stopPolling() {
   if (state.pollTimer) {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
+  }
+}
+
+function stopQuoteAutoRefresh() {
+  if (state.quoteTimer) {
+    clearInterval(state.quoteTimer);
+    state.quoteTimer = null;
+  }
+}
+
+function startQuoteAutoRefresh() {
+  stopQuoteAutoRefresh();
+  state.quoteTimer = setInterval(() => {
+    if (!state.autoQuoteEnabled || state.mode !== 'cloud' || !state.syncWebhookUrl) return;
+    if (isTaiwanTradingHours()) {
+      refreshLiveQuotes(true);
+    }
+  }, 60000);
+}
+
+async function refreshLiveQuotes(silent = false) {
+  if (!state.syncWebhookUrl) {
+    if (!silent) showBanner('尚未設定雲端 Webhook，無法抓取即時股價。', true);
+    return;
+  }
+
+  const latestSnap = state.snapshots[state.snapshots.length - 1];
+  if (!latestSnap || latestSnap.holdings.length === 0) return;
+
+  const codes = [];
+  const names = [];
+  for (const h of latestSnap.holdings) {
+    const mapped = STOCK_NAME_TO_CODE[h.name];
+    if (mapped) codes.push(mapped);
+    else names.push(h.name);
+  }
+
+  const btn = $('btn-refresh-quotes');
+  btn.disabled = true;
+  if (!silent) showBanner('正在抓取台股最新市價（TWSE / Yahoo / OpenAPI）…');
+
+  try {
+    const sep = state.syncWebhookUrl.includes('?') ? '&' : '?';
+    const url = `${state.syncWebhookUrl}${sep}action=quotes&codes=${encodeURIComponent(codes.join(','))}&names=${encodeURIComponent(names.join(','))}`;
+    const resp = await fetch(url, { method: 'GET' });
+    const res = await resp.json();
+    if (!res.ok) throw new Error(res.error || '報價端點回傳失敗');
+
+    if (res.quotes && Object.keys(res.quotes).length > 0) {
+      state.liveQuotes = { ...state.liveQuotes, ...res.quotes };
+      state.quotesUpdatedAt = res.fetchedAt || new Date().toISOString();
+      state.quotesSource = res.source || 'LIVE';
+      renderAll();
+      if (!silent) {
+        showBanner(`📈 已更新最新股價（來源：${state.quotesSource}，共 ${Object.keys(res.quotes).length} 檔）。`);
+      }
+    } else if (!silent) {
+      showBanner('目前無法取得新報價，維持既有價格顯示。', true);
+    }
+  } catch (err) {
+    if (!silent) showBanner(`更新股價失敗：${err.message}`, true);
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -208,7 +379,7 @@ async function triggerCloudSync() {
     showBanner(`已偵測到 ${res.fileCount} 份新 CSV（${res.batchCount} 批），GitHub Actions 正在加密並更新網頁，每 5 秒自動檢查…`);
     const prevUpdatedAt = state.updatedAt;
     let attempts = 0;
-    const maxAttempts = 36; // 最長輪詢 3 分鐘
+    const maxAttempts = 36;
 
     stopPolling();
     state.pollTimer = setInterval(async () => {
@@ -221,8 +392,12 @@ async function triggerCloudSync() {
           state.updatedAt = decrypted.updatedAt || enc.updatedAt;
           state.syncWebhookUrl = decrypted.syncWebhookUrl || state.syncWebhookUrl;
           state.snapshots = decrypted.snapshots || [];
+          if (decrypted.latestQuotes) {
+            state.liveQuotes = { ...decrypted.latestQuotes, ...state.liveQuotes };
+          }
           state.selectedIndex = Math.max(0, state.snapshots.length - 1);
           renderAll();
+          refreshLiveQuotes(true);
           showBanner(`✅ 雲端同步完成！已載入最新快照（共 ${state.snapshots.length} 期）。`);
           btn.disabled = false;
           return;
@@ -277,16 +452,18 @@ async function handleLocalCsvFiles(fileList) {
 
 function currentSnapshot() {
   if (state.snapshots.length === 0) return null;
-  return state.snapshots[state.selectedIndex] || state.snapshots[state.snapshots.length - 1];
+  const base = state.snapshots[state.selectedIndex] || state.snapshots[state.snapshots.length - 1];
+  return applyLiveQuotesToSnapshot(base);
 }
 
 function renderAll() {
   const snap = currentSnapshot();
 
-  // Topbar meta & snapshot selector
   const modeLabel = state.mode === 'offline' ? '本機離線預覽模式' : '雲端 AES-256-GCM 加密模式';
-  const updText = state.updatedAt ? `・更新於 ${new Date(state.updatedAt).toLocaleString('zh-TW')}` : '';
-  $('sync-meta-line').textContent = `${modeLabel}${updText}`;
+  const quoteText = snap?.isLiveApplied && state.quotesUpdatedAt
+    ? `・⚡ 最新股價 ${new Date(state.quotesUpdatedAt).toLocaleTimeString('zh-TW')}`
+    : (state.updatedAt ? `・CSV 更新 ${new Date(state.updatedAt).toLocaleString('zh-TW')}` : '');
+  $('sync-meta-line').textContent = `${modeLabel}${quoteText}`;
 
   const sel = $('snapshot-select');
   sel.innerHTML = '';
@@ -306,9 +483,14 @@ function renderAll() {
   }
 
   $('btn-cloud-sync').classList.toggle('hidden', state.mode === 'offline');
+  $('btn-refresh-quotes').classList.toggle('hidden', state.mode === 'offline');
   $('btn-export-csv').disabled = !snap;
   $('btn-privacy').classList.toggle('active', state.privacyMask);
   $('btn-privacy').textContent = state.privacyMask ? '🙈 顯示金額' : '👁️ 隱私遮罩';
+
+  $('price-mode-group').querySelectorAll('.seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.mode === state.priceMode);
+  });
 
   if (!snap) {
     renderEmptyKpis();
@@ -337,7 +519,9 @@ function renderKpis(snap) {
   const holdings = snap.holdings;
 
   $('kpi-market-value').textContent = fmtMoney(totalMarketValue);
-  $('kpi-market-sub').textContent = `快照時間：${snap.dateLabel}`;
+  $('kpi-market-sub').textContent = snap.isLiveApplied
+    ? `⚡ 即時市價重算（基準：${snap.dateLabel}）`
+    : `📄 CSV 快照時間：${snap.dateLabel}`;
 
   $('kpi-cost').textContent = fmtMoney(totalCost);
   $('kpi-cost-sub').textContent = `共 ${holdings.length} 檔持股部位`;
@@ -366,9 +550,10 @@ function renderKpis(snap) {
 }
 
 function renderOverviewTab(snap) {
+  const effectiveSnaps = getEffectiveSnapshots();
   renderAllocationChart($('chart-allocation'), snap.holdings, state.privacyMask);
   renderPerformanceBarChart($('chart-bar'), snap.holdings, state.barMode, state.privacyMask);
-  renderHistoryChart($('chart-history'), state.snapshots, state.lineMode, state.privacyMask);
+  renderHistoryChart($('chart-history'), effectiveSnaps, state.lineMode, state.privacyMask);
 
   const totalVal = snap.summary.totalMarketValue || snap.holdings.reduce((s, h) => s + h.marketValue, 0);
   const sorted = [...snap.holdings].sort((a, b) => b.marketValue - a.marketValue);
@@ -376,11 +561,14 @@ function renderOverviewTab(snap) {
   tbody.innerHTML = sorted.map((h) => {
     const weight = totalVal > 0 ? (h.marketValue / totalVal) * 100 : 0;
     const cls = signClass(h.estPnL);
+    const chgHtml = h.dayChangePct !== null && h.dayChangePct !== undefined
+      ? `<span class="day-chg ${signClass(h.dayChangePct)}">${fmtPct(h.dayChangePct, true)}</span>`
+      : '';
     return `
       <tr>
         <td><strong>${esc(h.name)}</strong></td>
         <td class="num">${fmtNum(h.shares)}</td>
-        <td class="num">${fmtNum(h.marketPrice, 2)}</td>
+        <td class="num">${fmtNum(h.marketPrice, 2)}${chgHtml}</td>
         <td class="num">${fmtMoney(h.marketValue)}</td>
         <td class="num">${weight.toFixed(2)}%</td>
         <td class="num ${cls}">${fmtMoney(h.estPnL, true)}</td>
@@ -421,7 +609,6 @@ function renderHoldingsTab(snap) {
 
   $('holdings-count-tag').textContent = `顯示 ${list.length} / ${snap.holdings.length} 檔`;
 
-  // 更新排序指標箭頭
   const ths = $('holdings-detail-table').querySelectorAll('thead th[data-sort]');
   ths.forEach((th) => {
     const base = th.dataset.label || th.textContent.replace(/[▲▼\s]+$/g, '');
@@ -436,13 +623,16 @@ function renderHoldingsTab(snap) {
   const tbody = $('holdings-detail-table').querySelector('tbody');
   tbody.innerHTML = list.map((h) => {
     const cls = signClass(h.estPnL);
+    const chgHtml = h.dayChangePct !== null && h.dayChangePct !== undefined
+      ? `<span class="day-chg ${signClass(h.dayChangePct)}">${fmtPct(h.dayChangePct, true)}</span>`
+      : '';
     return `
       <tr>
         <td><strong>${esc(h.name)}</strong></td>
         <td class="num">${fmtNum(h.shares)}</td>
         <td>${esc(h.tradeType)}</td>
         <td class="num">${fmtNum(h.avgPrice, 2)}</td>
-        <td class="num">${fmtNum(h.marketPrice, 2)}</td>
+        <td class="num">${fmtNum(h.marketPrice, 2)}${chgHtml}</td>
         <td class="num">${fmtMoney(h.marketValue)}</td>
         <td class="num">${fmtMoney(h.cost)}</td>
         <td class="num ${cls}">${fmtMoney(h.estPnL, true)}</td>
@@ -476,9 +666,10 @@ function renderHoldingsTab(snap) {
 }
 
 function renderDiffTab() {
+  const effectiveSnaps = getEffectiveSnapshots();
   const idx = state.selectedIndex;
-  const curr = state.snapshots[idx];
-  const prev = idx > 0 ? state.snapshots[idx - 1] : null;
+  const curr = effectiveSnaps[idx];
+  const prev = idx > 0 ? effectiveSnaps[idx - 1] : null;
 
   if (!curr || !prev) {
     $('diff-period-label').textContent = curr ? `目前僅有 ${curr.dateLabel} 單期快照` : '-';
@@ -549,8 +740,9 @@ function renderDiffTab() {
 }
 
 function renderStockHistoryTab() {
+  const effectiveSnaps = getEffectiveSnapshots();
   const namesSet = new Set();
-  for (const s of state.snapshots) {
+  for (const s of effectiveSnaps) {
     for (const h of s.holdings) namesSet.add(h.name);
   }
   const names = Array.from(namesSet);
@@ -568,7 +760,7 @@ function renderStockHistoryTab() {
   `).join('');
 
   const series = [];
-  for (const s of state.snapshots) {
+  for (const s of effectiveSnaps) {
     const found = s.holdings.find((h) => h.name === state.selectedStock);
     if (found) {
       series.push({ dateLabel: s.dateLabel, ...found });
@@ -615,6 +807,25 @@ function bindEvents() {
     renderAll();
   });
 
+  $('price-mode-group').addEventListener('click', (e) => {
+    const btn = e.target.closest('.seg-btn');
+    if (!btn) return;
+    state.priceMode = btn.dataset.mode;
+    renderAll();
+  });
+
+  $('btn-refresh-quotes').addEventListener('click', () => refreshLiveQuotes(false));
+
+  $('auto-quote-toggle').addEventListener('change', (e) => {
+    state.autoQuoteEnabled = e.target.checked;
+    if (state.autoQuoteEnabled) {
+      refreshLiveQuotes(true);
+      startQuoteAutoRefresh();
+    } else {
+      stopQuoteAutoRefresh();
+    }
+  });
+
   $('btn-cloud-sync').addEventListener('click', triggerCloudSync);
 
   $('btn-privacy').addEventListener('click', () => {
@@ -629,7 +840,6 @@ function bindEvents() {
 
   $('btn-lock').addEventListener('click', lockTerminal);
 
-  // Tabs
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const target = btn.dataset.tab;
@@ -645,7 +855,6 @@ function bindEvents() {
     });
   });
 
-  // Chart toggles
   $('bar-mode-group').addEventListener('click', (e) => {
     const btn = e.target.closest('.seg-btn');
     if (!btn) return;
@@ -660,10 +869,9 @@ function bindEvents() {
     if (!btn) return;
     state.lineMode = btn.dataset.mode;
     $('line-mode-group').querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    renderHistoryChart($('chart-history'), state.snapshots, state.lineMode, state.privacyMask);
+    renderHistoryChart($('chart-history'), getEffectiveSnapshots(), state.lineMode, state.privacyMask);
   });
 
-  // Holdings search, filter & sort
   $('holdings-search').addEventListener('input', (e) => {
     state.holdingsSearch = e.target.value;
     const snap = currentSnapshot();
@@ -693,7 +901,6 @@ function bindEvents() {
     if (snap) renderHoldingsTab(snap);
   });
 
-  // Stock history selection
   $('stock-history-select').addEventListener('change', (e) => {
     state.selectedStock = e.target.value;
     renderStockHistoryTab();
