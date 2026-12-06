@@ -30,6 +30,7 @@ const state = {
   updatedAt: null,
   syncWebhookUrl: '',
   snapshots: [],
+  selectedAccount: 'all', // 'all' | '證券台股' | '鉅亨買基金' | ...
   selectedIndex: 0,
   activeTab: 'overview',
   privacyMask: false,
@@ -79,6 +80,18 @@ function fmtNum(val, digits = 0, showSign = false) {
   return formatted;
 }
 
+function fmtShares(val, showSign = false) {
+  const n = Number(val) || 0;
+  const maxFrac = Number.isInteger(n) ? 0 : 3;
+  const formatted = Math.abs(n).toLocaleString('zh-TW', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: maxFrac,
+  });
+  if (n < 0) return `-${formatted}`;
+  if (showSign && n > 0) return `+${formatted}`;
+  return formatted;
+}
+
 function fmtPct(val, showSign = false) {
   const n = Number(val) || 0;
   const absStr = Math.abs(n).toFixed(2);
@@ -121,10 +134,80 @@ function lookupQuoteForHolding(holding) {
   return null;
 }
 
-function applyLiveQuotesToSnapshot(snap) {
+function inferAccount(snap) {
+  if (snap.account) return snap.account;
+  if (/鉅亨|基金|anue/i.test(snap.fileName || '')) return '鉅亨買基金';
+  return '證券台股';
+}
+
+function getDistinctAccounts() {
+  const set = new Set();
+  for (const s of state.snapshots) {
+    set.add(inferAccount(s));
+  }
+  return Array.from(set);
+}
+
+function getAccountScopedSnapshots() {
+  const cleaned = state.snapshots
+    .filter((s) => !(s.fileName || '').includes('的副本'))
+    .map((s) => {
+      const acct = inferAccount(s);
+      return {
+        ...s,
+        account: acct,
+        holdings: (s.holdings || []).map((h) => ({ ...h, account: h.account || acct })),
+      };
+    });
+
+  if (state.selectedAccount !== 'all') {
+    return cleaned.filter((s) => s.account === state.selectedAccount);
+  }
+
+  // 「全部帳戶合併」：按時間順序推進，每個時間點彙整各帳戶當下最新已知快照
+  const byTime = [...cleaned].sort((a, b) => {
+    const tA = new Date(a.snapshotTime).getTime() || 0;
+    const tB = new Date(b.snapshotTime).getTime() || 0;
+    return tA !== tB ? tA - tB : (a.fileName || '').localeCompare(b.fileName || '');
+  });
+
+  const latestPerAcct = new Map();
+  const combinedTimeline = [];
+
+  for (const s of byTime) {
+    latestPerAcct.set(s.account, s);
+    const activeSnaps = Array.from(latestPerAcct.values());
+    const mergedHoldings = activeSnaps.flatMap((x) => x.holdings);
+    const totalMarketValue = mergedHoldings.reduce((sum, h) => sum + h.marketValue, 0);
+    const totalCost = mergedHoldings.reduce((sum, h) => sum + h.cost, 0);
+    const totalPnL = mergedHoldings.reduce((sum, h) => sum + h.estPnL, 0);
+    const totalReturnRate = totalCost > 0 ? Number(((totalPnL / totalCost) * 100).toFixed(2)) : 0;
+
+    combinedTimeline.push({
+      id: `combined_${s.snapshotTime}`,
+      fileName: activeSnaps.map((x) => x.fileName).join(' + '),
+      account: '全部帳戶合併',
+      snapshotTime: s.snapshotTime,
+      dateLabel: activeSnaps.length > 1
+        ? `${s.dateLabel} (全${activeSnaps.length}帳戶)`
+        : `${s.dateLabel} (${s.account})`,
+      holdings: mergedHoldings,
+      summary: {
+        totalMarketValue,
+        totalCost,
+        totalPnL,
+        totalReturnRate,
+        marginCash: activeSnaps.reduce((sum, x) => sum + (x.summary?.marginCash || 0), 0),
+        interest: activeSnaps.reduce((sum, x) => sum + (x.summary?.interest || 0), 0),
+      },
+    });
+  }
+  return combinedTimeline;
+}
+
+function applyLiveQuotesToSnapshot(snap, isLatestFlag) {
   if (!snap) return null;
-  const isLatest = state.selectedIndex === state.snapshots.length - 1;
-  if (state.priceMode !== 'live' || !isLatest || Object.keys(state.liveQuotes).length === 0) {
+  if (state.priceMode !== 'live' || !isLatestFlag || Object.keys(state.liveQuotes).length === 0) {
     return { ...snap, isLiveApplied: false };
   }
 
@@ -175,13 +258,10 @@ function applyLiveQuotesToSnapshot(snap) {
 }
 
 function getEffectiveSnapshots() {
-  return state.snapshots.map((s, idx) => {
-    if (idx !== state.snapshots.length - 1 || state.priceMode !== 'live') return s;
-    const prevSelected = state.selectedIndex;
-    state.selectedIndex = idx;
-    const res = applyLiveQuotesToSnapshot(s);
-    state.selectedIndex = prevSelected;
-    return res;
+  const scoped = getAccountScopedSnapshots();
+  return scoped.map((s, idx) => {
+    if (idx !== scoped.length - 1 || state.priceMode !== 'live') return s;
+    return applyLiveQuotesToSnapshot(s, true);
   });
 }
 
@@ -235,7 +315,8 @@ async function attemptUnlock(password, remember) {
     state.liveQuotes = decrypted.latestQuotes || {};
     state.quotesUpdatedAt = decrypted.quotesUpdatedAt || null;
     state.quotesSource = Object.keys(state.liveQuotes).length > 0 ? 'ENCRYPTED_CACHE' : '';
-    state.selectedIndex = Math.max(0, state.snapshots.length - 1);
+    state.selectedAccount = 'all';
+    state.selectedIndex = Math.max(0, getAccountScopedSnapshots().length - 1);
 
     if (remember) {
       localStorage.setItem(STORAGE_PWD_KEY, password);
@@ -312,7 +393,8 @@ async function refreshLiveQuotes(silent = false) {
     return;
   }
 
-  const latestSnap = state.snapshots[state.snapshots.length - 1];
+  const latestAll = getAccountScopedSnapshots();
+  const latestSnap = latestAll[latestAll.length - 1];
   if (!latestSnap || latestSnap.holdings.length === 0) return;
 
   const codes = [];
@@ -395,7 +477,7 @@ async function triggerCloudSync() {
           if (decrypted.latestQuotes) {
             state.liveQuotes = { ...decrypted.latestQuotes, ...state.liveQuotes };
           }
-          state.selectedIndex = Math.max(0, state.snapshots.length - 1);
+          state.selectedIndex = Math.max(0, getAccountScopedSnapshots().length - 1);
           renderAll();
           refreshLiveQuotes(true);
           showBanner(`✅ 雲端同步完成！已載入最新快照（共 ${state.snapshots.length} 期）。`);
@@ -442,7 +524,7 @@ async function handleLocalCsvFiles(fileList) {
 
     if (state.mode === 'locked') state.mode = 'offline';
     state.snapshots = merged;
-    state.selectedIndex = Math.max(0, merged.length - 1);
+    state.selectedIndex = Math.max(0, getAccountScopedSnapshots().length - 1);
     enterDashboard();
     showBanner(`📂 已載入 ${files.length} 份本機 CSV，目前共 ${merged.length} 期快照（僅於瀏覽器記憶體預覽）。`);
   } catch (err) {
@@ -451,12 +533,24 @@ async function handleLocalCsvFiles(fileList) {
 }
 
 function currentSnapshot() {
-  if (state.snapshots.length === 0) return null;
-  const base = state.snapshots[state.selectedIndex] || state.snapshots[state.snapshots.length - 1];
-  return applyLiveQuotesToSnapshot(base);
+  const scoped = getAccountScopedSnapshots();
+  if (scoped.length === 0) return null;
+  const idx = Math.min(state.selectedIndex, scoped.length - 1);
+  const base = scoped[idx] || scoped[scoped.length - 1];
+  return applyLiveQuotesToSnapshot(base, idx === scoped.length - 1);
 }
 
 function renderAll() {
+  const accounts = getDistinctAccounts();
+  const acctSel = $('account-select');
+  acctSel.innerHTML = `<option value="all" ${state.selectedAccount === 'all' ? 'selected' : ''}>全部帳戶合併 (${accounts.length}帳戶)</option>` +
+    accounts.map((a) => `<option value="${esc(a)}" ${state.selectedAccount === a ? 'selected' : ''}>${esc(a)}</option>`).join('');
+
+  const scoped = getAccountScopedSnapshots();
+  if (state.selectedIndex >= scoped.length) {
+    state.selectedIndex = Math.max(0, scoped.length - 1);
+  }
+
   const snap = currentSnapshot();
 
   const modeLabel = state.mode === 'offline' ? '本機離線預覽模式' : '雲端 AES-256-GCM 加密模式';
@@ -467,13 +561,13 @@ function renderAll() {
 
   const sel = $('snapshot-select');
   sel.innerHTML = '';
-  if (state.snapshots.length === 0) {
+  if (scoped.length === 0) {
     const opt = document.createElement('option');
     opt.textContent = '尚無快照資料';
     sel.appendChild(opt);
   } else {
-    for (let i = state.snapshots.length - 1; i >= 0; i--) {
-      const s = state.snapshots[i];
+    for (let i = scoped.length - 1; i >= 0; i--) {
+      const s = scoped[i];
       const opt = document.createElement('option');
       opt.value = String(i);
       opt.textContent = `${s.dateLabel} (${s.holdings.length}檔)`;
@@ -567,7 +661,8 @@ function renderOverviewTab(snap) {
     return `
       <tr>
         <td><strong>${esc(h.name)}</strong></td>
-        <td class="num">${fmtNum(h.shares)}</td>
+        <td><span class="badge badge-hold">${esc(h.account || '證券台股')}</span></td>
+        <td class="num">${fmtShares(h.shares)}</td>
         <td class="num">${fmtNum(h.marketPrice, 2)}${chgHtml}</td>
         <td class="num">${fmtMoney(h.marketValue)}</td>
         <td class="num">${weight.toFixed(2)}%</td>
@@ -589,7 +684,10 @@ function renderHoldingsTab(snap) {
 
   if (query) {
     list = list.filter(
-      (h) => h.name.toLowerCase().includes(query) || h.tradeType.toLowerCase().includes(query)
+      (h) =>
+        h.name.toLowerCase().includes(query) ||
+        h.tradeType.toLowerCase().includes(query) ||
+        (h.account || '').toLowerCase().includes(query)
     );
   }
   if (state.holdingsFilter === 'gain') {
@@ -629,7 +727,8 @@ function renderHoldingsTab(snap) {
     return `
       <tr>
         <td><strong>${esc(h.name)}</strong></td>
-        <td class="num">${fmtNum(h.shares)}</td>
+        <td><span class="badge badge-hold">${esc(h.account || '證券台股')}</span></td>
+        <td class="num">${fmtShares(h.shares)}</td>
         <td>${esc(h.tradeType)}</td>
         <td class="num">${fmtNum(h.avgPrice, 2)}</td>
         <td class="num">${fmtNum(h.marketPrice, 2)}${chgHtml}</td>
@@ -652,6 +751,7 @@ function renderHoldingsTab(snap) {
   $('holdings-detail-table').querySelector('tfoot').innerHTML = `
     <tr>
       <td>篩選合計</td>
+      <td>-</td>
       <td class="num">-</td>
       <td>-</td>
       <td class="num">-</td>
@@ -730,9 +830,9 @@ function renderDiffTab() {
     <tr>
       <td><strong>${esc(r.name)}</strong></td>
       <td><span class="badge ${r.badgeCls}">${r.statusLabel}</span></td>
-      <td class="num">${fmtNum(r.pShares)}</td>
-      <td class="num">${fmtNum(r.cShares)}</td>
-      <td class="num ${signClass(r.dShares)}">${fmtNum(r.dShares, 0, true)}</td>
+      <td class="num">${fmtShares(r.pShares)}</td>
+      <td class="num">${fmtShares(r.cShares)}</td>
+      <td class="num ${signClass(r.dShares)}">${fmtShares(r.dShares, true)}</td>
       <td class="num ${signClass(r.dVal)}">${fmtMoney(r.dVal, true)}</td>
       <td class="num ${signClass(r.dPnL)}">${fmtMoney(r.dPnL, true)}</td>
     </tr>
@@ -774,7 +874,7 @@ function renderStockHistoryTab() {
     return `
       <tr>
         <td class="tabular">${esc(p.dateLabel)}</td>
-        <td class="num">${fmtNum(p.shares)}</td>
+        <td class="num">${fmtShares(p.shares)}</td>
         <td class="num">${fmtNum(p.avgPrice, 2)}</td>
         <td class="num">${fmtNum(p.marketPrice, 2)}</td>
         <td class="num">${fmtMoney(p.cost)}</td>
@@ -800,6 +900,12 @@ function bindEvents() {
   $('csv-file-input').addEventListener('change', async (e) => {
     await handleLocalCsvFiles(e.target.files);
     e.target.value = '';
+  });
+
+  $('account-select').addEventListener('change', (e) => {
+    state.selectedAccount = e.target.value || 'all';
+    state.selectedIndex = Math.max(0, getAccountScopedSnapshots().length - 1);
+    renderAll();
   });
 
   $('snapshot-select').addEventListener('change', (e) => {
