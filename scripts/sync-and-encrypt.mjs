@@ -19,6 +19,79 @@ const IV_BYTES = 12;
 const KEY_BYTES = 32;
 const TAG_BYTES = 16;
 
+const STOCK_NAME_TO_CODE = {
+  '富邦台50': '006208',
+  '國泰永續高股息': '00878',
+  '群益台灣精選高息': '00919',
+  '復華S&P500成長': '00924',
+  '野村臺灣新科技50': '00935',
+  '主動統一台股增長': '00981A',
+  '主動野村台灣50': '00985A',
+  '台積電': '2330',
+  '敦陽科': '2480',
+};
+
+async function fetchBulkMarketQuotes(holdingNames) {
+  const result = { quotes: {}, fetchedAt: null };
+  if (!holdingNames || holdingNames.length === 0) return result;
+
+  const byCode = new Map();
+  const byName = new Map();
+  const endpoints = [
+    { url: 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL', source: 'TWSE' },
+    { url: 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes', source: 'TPEX' },
+  ];
+
+  for (const ep of endpoints) {
+    try {
+      const resp = await fetch(ep.url, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!resp.ok) continue;
+      const rows = await resp.json();
+      if (!Array.isArray(rows)) continue;
+      for (const r of rows) {
+        const code = String(r.Code || r.SecuritiesCompanyCode || '').trim();
+        const name = String(r.Name || r.CompanyName || '').trim();
+        const price = parseNum(r.ClosingPrice || r.Close);
+        if (!code || price <= 0) continue;
+        const changeVal = parseNum(r.Change);
+        const prevClose = price - changeVal;
+        const changePct = prevClose > 0 ? Number(((changeVal / prevClose) * 100).toFixed(2)) : 0;
+        const entry = {
+          code,
+          name,
+          price,
+          prevClose,
+          changePct,
+          time: String(r.Date || ''),
+          isRealtime: false,
+          source: ep.source,
+        };
+        byCode.set(code, entry);
+        if (name) byName.set(name, entry);
+      }
+    } catch {
+      // 外部 API 暫時異常時略過，不影響主流程
+    }
+  }
+
+  for (const stockName of holdingNames) {
+    const mappedCode = STOCK_NAME_TO_CODE[stockName];
+    const entry = (mappedCode && byCode.get(mappedCode)) || byName.get(stockName);
+    if (entry) {
+      result.quotes[stockName] = entry;
+      if (mappedCode) result.quotes[mappedCode] = entry;
+    }
+  }
+
+  if (Object.keys(result.quotes).length > 0) {
+    result.fetchedAt = new Date().toISOString();
+  }
+  return result;
+}
+
 function deriveKey(password, salt) {
   return crypto.pbkdf2Sync(password, salt, KDF_ITERATIONS, KEY_BYTES, 'sha256');
 }
@@ -337,7 +410,7 @@ function collectIncomingFiles() {
   return incoming;
 }
 
-function main() {
+async function main() {
   const password = process.env.DASHBOARD_PASSWORD;
   if (!password) {
     throw new Error('缺少環境變數 DASHBOARD_PASSWORD（請在 GitHub Secrets 設定）。');
@@ -350,6 +423,8 @@ function main() {
     updatedAt: null,
     syncWebhookUrl: '',
     snapshots: [],
+    latestQuotes: {},
+    quotesUpdatedAt: null,
   };
 
   if (fs.existsSync(ENC_FILE_PATH)) {
@@ -382,6 +457,11 @@ function main() {
     return (a.fileName || '').localeCompare(b.fileName || '');
   });
 
+  // 取得最新一期持股名稱清單，並以全市場批次 API 更新加密收盤報價（不輸出任何個股名稱至公開 log）
+  const latestSnap = mergedSnapshots[mergedSnapshots.length - 1];
+  const holdingNames = latestSnap ? latestSnap.holdings.map((h) => h.name) : [];
+  const bulkQuotes = await fetchBulkMarketQuotes(holdingNames);
+
   // 若仍為空殼且完全沒有新檔與 webhook，不強制覆寫空殼
   if (mergedSnapshots.length === 0 && !webhookUrl && fs.existsSync(ENC_FILE_PATH)) {
     const existing = JSON.parse(fs.readFileSync(ENC_FILE_PATH, 'utf8'));
@@ -396,13 +476,15 @@ function main() {
     updatedAt: new Date().toISOString(),
     syncWebhookUrl: webhookUrl || state.syncWebhookUrl || '',
     snapshots: mergedSnapshots,
+    latestQuotes: Object.keys(bulkQuotes.quotes).length > 0 ? bulkQuotes.quotes : (state.latestQuotes || {}),
+    quotesUpdatedAt: bulkQuotes.fetchedAt || state.quotesUpdatedAt || null,
   };
 
   const encrypted = encryptPayload(nextState, password);
   fs.mkdirSync(path.dirname(ENC_FILE_PATH), { recursive: true });
   fs.writeFileSync(ENC_FILE_PATH, JSON.stringify(encrypted, null, 2) + '\n', 'utf8');
 
-  console.log(`✅ 加密同步完成：處理 ${addedOrUpdated} 份新 CSV，累計 ${mergedSnapshots.length} 期快照。`);
+  console.log(`✅ 加密同步完成：處理 ${addedOrUpdated} 份新 CSV，累計 ${mergedSnapshots.length} 期快照${bulkQuotes.fetchedAt ? '（已更新市場收盤報價）' : ''}。`);
 }
 
 main();
