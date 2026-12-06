@@ -249,6 +249,14 @@ function fetchTaiwanLiveQuotes_(codes, names) {
     }
   }
 
+  // 4. 附加 TWSE TWT48U_ALL 最新預告/近期除息現金股利（快取 1 小時）
+  const divMap = fetchTwseDividendsMap_();
+  for (const code of codeList) {
+    if (quotes[code] && divMap[code]) {
+      quotes[code].dividends = divMap[code];
+    }
+  }
+
   const out = {
     quotes: quotes,
     source: misHitCount > 0 ? 'TWSE_MIS' : 'TWSE_OPENAPI_YAHOO',
@@ -257,6 +265,37 @@ function fetchTaiwanLiveQuotes_(codes, names) {
     cache.put(cacheKey, JSON.stringify(out), 30);
   } catch (_) {}
   return out;
+}
+
+function fetchTwseDividendsMap_() {
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('twse_twt48u_div_map');
+  if (cached) {
+    try { return JSON.parse(cached); } catch (_) {}
+  }
+  const map = {};
+  try {
+    const resp = UrlFetchApp.fetch('https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL', { muteHttpExceptions: true });
+    if (resp.getResponseCode() === 200) {
+      const rows = JSON.parse(resp.getContentText());
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          const code = String(r.Code || '').trim();
+          const cash = parseNum_(r.CashDividend);
+          const rocDate = String(r.Date || '').trim();
+          if (!code || cash <= 0 || rocDate.length < 7) continue;
+          const y = parseInt(rocDate.slice(0, rocDate.length - 4), 10) + 1911;
+          const m = rocDate.slice(-4, -2);
+          const d = rocDate.slice(-2);
+          const exDate = y + '-' + m + '-' + d;
+          if (!map[code]) map[code] = [];
+          map[code].push({ exDate: exDate, amount: cash });
+        }
+      }
+    }
+    cache.put('twse_twt48u_div_map', JSON.stringify(map), 3600);
+  } catch (_) {}
+  return map;
 }
 
 function fetchYahooQuote_(symbol) {
