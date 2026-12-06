@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TWSE Portfolio Terminal — 台股投資組合互動追蹤儀表板</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./css/style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+
+  <!-- 密碼鎖定頁 -->
+  <main id="lock-screen" class="lock-screen">
+    <section class="lock-card">
+      <div class="lock-badge">
+        <span class="pulse-dot"></span>
+        <span>AES-256-GCM • PBKDF2-SHA256 (210,000)</span>
+      </div>
+      <h1 class="lock-title">台股投資組合金融終端</h1>
+      <p class="lock-subtitle">所有持股數據於 GitHub 端點全程加密儲存，僅在您的瀏覽器本地解密還原。</p>
+
+      <div id="enc-status-box" class="status-pill">正在檢查加密資料狀態…</div>
+
+      <form id="unlock-form" class="unlock-form" autocomplete="off">
+        <label class="field-label" for="password-input">解密密碼 (Dashboard Password)</label>
+        <div class="password-row">
+          <input
+            id="password-input"
+            type="password"
+            class="terminal-input"
+            placeholder="輸入您的儀表板密碼…"
+            required
+          />
+          <button type="submit" id="btn-unlock" class="btn btn-primary">🔓 解鎖終端</button>
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="remember-device" />
+          <span>記住此裝置（儲存於本機 localStorage，點擊「鎖定」即刻清除）</span>
+        </label>
+        <p id="unlock-error" class="error-msg hidden" role="alert"></p>
+      </form>
+
+      <div class="divider"><span>或離線立即測試</span></div>
+
+      <div class="offline-box">
+        <button type="button" id="btn-lock-preview-csv" class="btn btn-ghost btn-full">
+          📂 本機載入 CSV 立即預覽（可多選）
+        </button>
+        <p class="hint-text">支援 UTF-8 / Big5 券商未實現損益 CSV；多選不同日期檔案即可測試歷史折線與前後期異動。</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- 主儀表板 -->
+  <div id="dashboard-view" class="dashboard-shell hidden">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-icon">TW</div>
+        <div>
+          <div class="brand-name">PORTFOLIO TERMINAL</div>
+          <div id="sync-meta-line" class="brand-meta">雲端加密模式</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="select-wrap">
+          <label for="snapshot-select" class="sr-only">選擇快照日期</label>
+          <select id="snapshot-select" class="terminal-select"></select>
+        </div>
+
+        <button type="button" id="btn-cloud-sync" class="btn btn-cyan" title="觸發 Google Apps Script 檢查雲端新 CSV">
+          🔄 同步雲端 CSV
+        </button>
+        <button type="button" id="btn-privacy" class="btn btn-ghost" title="隱藏／顯示所有金額">
+          👁️ 隱私遮罩
+        </button>
+        <button type="button" id="btn-import-csv" class="btn btn-ghost" title="匯入本機 CSV（可多選）">
+          📂 匯入本機 CSV
+        </button>
+        <button type="button" id="btn-export-csv" class="btn btn-ghost" title="匯出目前快照為 UTF-8 BOM CSV">
+          ⬇️ 匯出 CSV
+        </button>
+        <button type="button" id="btn-lock" class="btn btn-danger-ghost" title="清除金鑰並鎖定">
+          🔒 鎖定
+        </button>
+      </div>
+    </header>
+
+    <div id="sync-banner" class="sync-banner hidden" role="status"></div>
+
+    <!-- 5 張 KPI 卡片 -->
+    <section class="kpi-grid" aria-label="核心績效指標">
+      <article class="kpi-card">
+        <div class="kpi-label">總預估現值</div>
+        <div id="kpi-market-value" class="kpi-value tabular">-</div>
+        <div id="kpi-market-sub" class="kpi-sub tabular">-</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">總投入成本</div>
+        <div id="kpi-cost" class="kpi-value tabular">-</div>
+        <div id="kpi-cost-sub" class="kpi-sub tabular">-</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">總預估損益 / 報酬率</div>
+        <div id="kpi-pnl" class="kpi-value tabular">-</div>
+        <div id="kpi-return" class="kpi-sub tabular">-</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">盈虧家數 / 最佳標的</div>
+        <div id="kpi-winloss" class="kpi-value tabular">-</div>
+        <div id="kpi-best" class="kpi-sub tabular">-</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">最大重倉標的 / 佔比</div>
+        <div id="kpi-top-name" class="kpi-value">-</div>
+        <div id="kpi-top-share" class="kpi-sub tabular">-</div>
+      </article>
+    </section>
+
+    <!-- 4 大互動分頁導覽 -->
+    <nav class="tab-nav" role="tablist" aria-label="功能分頁">
+      <button type="button" class="tab-btn active" data-tab="overview" role="tab" aria-selected="true">總覽儀表板</button>
+      <button type="button" class="tab-btn" data-tab="holdings" role="tab" aria-selected="false">持股明細</button>
+      <button type="button" class="tab-btn" data-tab="diff" role="tab" aria-selected="false">前後期異動</button>
+      <button type="button" class="tab-btn" data-tab="history" role="tab" aria-selected="false">個股歷史追蹤</button>
+    </nav>
+
+    <!-- 分頁 1：總覽儀表板 -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="charts-grid">
+        <article class="panel-card">
+          <div class="panel-header">
+            <h2>持股配置環圈圖</h2>
+            <span class="panel-tag">依現值佔比</span>
+          </div>
+          <div class="chart-box chart-doughnut">
+            <canvas id="chart-allocation"></canvas>
+          </div>
+        </article>
+
+        <article class="panel-card">
+          <div class="panel-header">
+            <h2>各檔損益表現</h2>
+            <div class="seg-group" id="bar-mode-group">
+              <button type="button" class="seg-btn active" data-mode="pnl">損益 (NT$)</button>
+              <button type="button" class="seg-btn" data-mode="return">報酬率 (%)</button>
+            </div>
+          </div>
+          <div class="chart-box">
+            <canvas id="chart-bar"></canvas>
+          </div>
+        </article>
+      </div>
+
+      <article class="panel-card">
+        <div class="panel-header">
+          <h2>歷史資產趨勢</h2>
+          <div class="seg-group" id="line-mode-group">
+            <button type="button" class="seg-btn active" data-mode="valueCost">總現值 vs 總成本</button>
+            <button type="button" class="seg-btn" data-mode="pnl">總損益走勢</button>
+            <button type="button" class="seg-btn" data-mode="return">總報酬率 (%)</button>
+          </div>
+        </div>
+        <div class="chart-box chart-line">
+          <canvas id="chart-history"></canvas>
+        </div>
+      </article>
+
+      <article class="panel-card">
+        <div class="panel-header">
+          <h2>最新持股速覽表</h2>
+          <span id="overview-table-meta" class="panel-tag">依現值由高到低</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table" id="overview-quick-table">
+            <thead>
+              <tr>
+                <th>股票名稱</th>
+                <th class="num">股數</th>
+                <th class="num">市價</th>
+                <th class="num">現值</th>
+                <th class="num">佔比</th>
+                <th class="num">預估損益</th>
+                <th class="num">報酬率</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- 分頁 2：持股明細 -->
+    <section id="tab-holdings" class="tab-panel hidden">
+      <article class="panel-card">
+        <div class="panel-header wrap-header">
+          <div class="filter-bar">
+            <input
+              type="search"
+              id="holdings-search"
+              class="terminal-input search-input"
+              placeholder="搜尋股票名稱或交易別…"
+            />
+            <div class="seg-group" id="holdings-filter-group">
+              <button type="button" class="seg-btn active" data-filter="all">全部</button>
+              <button type="button" class="seg-btn" data-filter="gain">僅看獲利</button>
+              <button type="button" class="seg-btn" data-filter="loss">僅看虧損</button>
+            </div>
+          </div>
+          <span id="holdings-count-tag" class="panel-tag">共 0 檔</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table sortable" id="holdings-detail-table">
+            <thead>
+              <tr>
+                <th data-sort="name">股票名稱</th>
+                <th class="num" data-sort="shares">股數</th>
+                <th data-sort="tradeType">交易別</th>
+                <th class="num" data-sort="avgPrice">成交均價</th>
+                <th class="num" data-sort="marketPrice">市價</th>
+                <th class="num" data-sort="marketValue">現值</th>
+                <th class="num" data-sort="cost">付出成本</th>
+                <th class="num" data-sort="estPnL">預估損益</th>
+                <th class="num" data-sort="returnRate">報酬率</th>
+                <th class="num" data-sort="weight">佔比</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+            <tfoot></tfoot>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- 分頁 3：前後期異動 -->
+    <section id="tab-diff" class="tab-panel hidden">
+      <article class="panel-card">
+        <div class="panel-header wrap-header">
+          <div>
+            <h2>前後期持股異動比對</h2>
+            <p id="diff-period-label" class="panel-sub">-</p>
+          </div>
+          <div id="diff-badges" class="diff-badges"></div>
+        </div>
+
+        <div id="diff-empty-state" class="empty-box hidden">
+          目前僅有 1 期快照，尚無法比對前後期變化。您可以等待下次雲端同步，或按上方「📂 匯入本機 CSV」一次選取多個不同日期的 CSV 檔即可立即預覽異動！
+        </div>
+
+        <div class="table-wrap" id="diff-table-wrap">
+          <table class="data-table" id="diff-table">
+            <thead>
+              <tr>
+                <th>股票名稱</th>
+                <th>異動狀態</th>
+                <th class="num">前期股數</th>
+                <th class="num">本期股數</th>
+                <th class="num">股數變化</th>
+                <th class="num">現值變化</th>
+                <th class="num">損益變化</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- 分頁 4：個股歷史追蹤 -->
+    <section id="tab-history" class="tab-panel hidden">
+      <article class="panel-card">
+        <div class="panel-header wrap-header">
+          <div>
+            <h2>個股歷次快照追蹤</h2>
+            <p class="panel-sub">觀察單一標的市價、成交均價與持股部位隨時間的變化</p>
+          </div>
+          <select id="stock-history-select" class="terminal-select"></select>
+        </div>
+
+        <div id="stock-chips" class="stock-chips"></div>
+
+        <div class="chart-box chart-line">
+          <canvas id="chart-stock-history"></canvas>
+        </div>
+
+        <div class="table-wrap" style="margin-top: 16px;">
+          <table class="data-table" id="stock-history-table">
+            <thead>
+              <tr>
+                <th>快照日期</th>
+                <th class="num">股數</th>
+                <th class="num">成交均價</th>
+                <th class="num">市價</th>
+                <th class="num">付出成本</th>
+                <th class="num">預估現值</th>
+                <th class="num">預估損益</th>
+                <th class="num">報酬率</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </div>
+
+  <!-- 隱藏的共用多檔 CSV 選擇器 -->
+  <input type="file" id="csv-file-input" accept=".csv,text/csv" multiple class="hidden" />
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
