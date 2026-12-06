@@ -1,5 +1,6 @@
 import { decryptPortfolio } from './crypto.js';
 import { decodeCsvFile, parseBrokerCsvText, exportSnapshotCsvBom } from './csv-parser.js';
+import { computeHoldingDividend } from './dividends.js';
 import {
   destroyAllCharts,
   renderAllocationChart,
@@ -207,45 +208,55 @@ function getAccountScopedSnapshots() {
 
 function applyLiveQuotesToSnapshot(snap, isLatestFlag) {
   if (!snap) return null;
-  if (state.priceMode !== 'live' || !isLatestFlag || Object.keys(state.liveQuotes).length === 0) {
-    return { ...snap, isLiveApplied: false };
-  }
+  const useLive = state.priceMode === 'live' && isLatestFlag && Object.keys(state.liveQuotes).length > 0;
 
   let matched = 0;
   const updatedHoldings = snap.holdings.map((h) => {
+    const code = STOCK_NAME_TO_CODE[h.name];
     const q = lookupQuoteForHolding(h);
-    if (!q || !q.price || q.price <= 0) {
-      return { ...h, dayChangePct: null };
+    let nextH = { ...h, dayChangePct: null };
+
+    if (useLive && q && q.price > 0) {
+      matched++;
+      const marketPrice = Number(q.price);
+      const marketValue = Math.round(h.shares * marketPrice);
+      const estPnL = marketValue - h.cost;
+      const returnRate = h.cost > 0 ? Number(((estPnL / h.cost) * 100).toFixed(2)) : 0;
+      nextH = {
+        ...nextH,
+        marketPrice,
+        marketValue,
+        estPnL,
+        totalPnL: estPnL,
+        returnRate,
+        dayChangePct: q.changePct ?? null,
+        quoteSource: q.source || '',
+      };
     }
-    matched++;
-    const marketPrice = Number(q.price);
-    const marketValue = Math.round(h.shares * marketPrice);
-    const estPnL = marketValue - h.cost;
-    const returnRate = h.cost > 0 ? Number(((estPnL / h.cost) * 100).toFixed(2)) : 0;
+
+    const divInfo = computeHoldingDividend(nextH, code, q);
     return {
-      ...h,
-      marketPrice,
-      marketValue,
-      estPnL,
-      totalPnL: estPnL,
-      returnRate,
-      dayChangePct: q.changePct ?? null,
-      quoteSource: q.source || '',
+      ...nextH,
+      freqLabel: divInfo.freqLabel,
+      dps: divInfo.dps,
+      annualDividend: divInfo.annualDividend,
+      yieldOnMarket: divInfo.yieldOnMarket,
+      yieldOnCost: divInfo.yieldOnCost,
+      divDetailText: divInfo.detailText,
     };
   });
 
-  if (matched === 0) {
-    return { ...snap, isLiveApplied: false };
-  }
-
   const totalMarketValue = updatedHoldings.reduce((s, h) => s + h.marketValue, 0);
   const totalCost = updatedHoldings.reduce((s, h) => s + h.cost, 0);
-  const totalPnL = totalMarketValue - totalCost;
+  const totalPnL = updatedHoldings.reduce((s, h) => s + h.estPnL, 0);
   const totalReturnRate = totalCost > 0 ? Number(((totalPnL / totalCost) * 100).toFixed(2)) : 0;
+  const totalAnnualDividend = updatedHoldings.reduce((s, h) => s + (h.annualDividend || 0), 0);
+  const portfolioYieldMarket = totalMarketValue > 0 ? Number(((totalAnnualDividend / totalMarketValue) * 100).toFixed(2)) : 0;
+  const portfolioYieldCost = totalCost > 0 ? Number(((totalAnnualDividend / totalCost) * 100).toFixed(2)) : 0;
 
   return {
     ...snap,
-    isLiveApplied: true,
+    isLiveApplied: useLive && matched > 0,
     holdings: updatedHoldings,
     summary: {
       ...snap.summary,
@@ -253,6 +264,9 @@ function applyLiveQuotesToSnapshot(snap, isLatestFlag) {
       totalCost,
       totalPnL,
       totalReturnRate,
+      totalAnnualDividend,
+      portfolioYieldMarket,
+      portfolioYieldCost,
     },
   };
 }
@@ -600,16 +614,24 @@ function renderAll() {
 }
 
 function renderEmptyKpis() {
-  ['kpi-market-value', 'kpi-cost', 'kpi-pnl', 'kpi-winloss', 'kpi-top-name'].forEach((id) => {
+  ['kpi-market-value', 'kpi-cost', 'kpi-pnl', 'kpi-dividend', 'kpi-winloss', 'kpi-top-name'].forEach((id) => {
     $(id).textContent = '-';
   });
-  ['kpi-market-sub', 'kpi-cost-sub', 'kpi-return', 'kpi-best', 'kpi-top-share'].forEach((id) => {
+  ['kpi-market-sub', 'kpi-cost-sub', 'kpi-return', 'kpi-dividend-sub', 'kpi-best', 'kpi-top-share'].forEach((id) => {
     $(id).textContent = '尚無資料';
   });
 }
 
 function renderKpis(snap) {
-  const { totalMarketValue, totalCost, totalPnL, totalReturnRate } = snap.summary;
+  const {
+    totalMarketValue,
+    totalCost,
+    totalPnL,
+    totalReturnRate,
+    totalAnnualDividend = 0,
+    portfolioYieldMarket = 0,
+    portfolioYieldCost = 0,
+  } = snap.summary;
   const holdings = snap.holdings;
 
   $('kpi-market-value').textContent = fmtMoney(totalMarketValue);
@@ -627,6 +649,12 @@ function renderKpis(snap) {
   const retEl = $('kpi-return');
   retEl.textContent = `報酬率 ${fmtPct(totalReturnRate, true)}`;
   retEl.className = `kpi-sub tabular ${signClass(totalReturnRate)}`;
+
+  const divEl = $('kpi-dividend');
+  divEl.textContent = fmtMoney(totalAnnualDividend);
+  divEl.className = `kpi-value tabular ${totalAnnualDividend > 0 ? 'up' : ''}`;
+  const monthlyAvg = Math.round(totalAnnualDividend / 12);
+  $('kpi-dividend-sub').textContent = `現值殖利率 ${portfolioYieldMarket.toFixed(2)}%｜月均 ${fmtMoney(monthlyAvg)}（成本 ${portfolioYieldCost.toFixed(2)}%）`;
 
   const wins = holdings.filter((h) => h.estPnL > 0).length;
   const losses = holdings.filter((h) => h.estPnL < 0).length;
@@ -668,6 +696,8 @@ function renderOverviewTab(snap) {
         <td class="num">${weight.toFixed(2)}%</td>
         <td class="num ${cls}">${fmtMoney(h.estPnL, true)}</td>
         <td class="num ${cls}">${fmtPct(h.returnRate, true)}</td>
+        <td class="num" title="${esc(h.divDetailText)}">${h.annualDividend > 0 ? fmtMoney(h.annualDividend) : '-'}</td>
+        <td class="num" title="${esc(h.divDetailText)}">${h.yieldOnMarket > 0 ? fmtPct(h.yieldOnMarket) : '-'}</td>
       </tr>
     `;
   }).join('');
@@ -724,6 +754,10 @@ function renderHoldingsTab(snap) {
     const chgHtml = h.dayChangePct !== null && h.dayChangePct !== undefined
       ? `<span class="day-chg ${signClass(h.dayChangePct)}">${fmtPct(h.dayChangePct, true)}</span>`
       : '';
+    const pillCls = h.dps > 0 ? 'div-pill' : 'div-pill none';
+    const dpsCell = h.dps > 0
+      ? `<span class="${pillCls}">${esc(h.freqLabel)}</span>$${fmtNum(h.dps, 2)}`
+      : `<span class="${pillCls}">${esc(h.freqLabel)}</span>`;
     return `
       <tr>
         <td><strong>${esc(h.name)}</strong></td>
@@ -736,6 +770,9 @@ function renderHoldingsTab(snap) {
         <td class="num">${fmtMoney(h.cost)}</td>
         <td class="num ${cls}">${fmtMoney(h.estPnL, true)}</td>
         <td class="num ${cls}">${fmtPct(h.returnRate, true)}</td>
+        <td class="num" title="${esc(h.divDetailText)}">${dpsCell}</td>
+        <td class="num ${h.annualDividend > 0 ? 'up' : ''}" title="${esc(h.divDetailText)}">${h.annualDividend > 0 ? fmtMoney(h.annualDividend) : '-'}</td>
+        <td class="num" title="成本殖利率 ${fmtPct(h.yieldOnCost)}｜${esc(h.divDetailText)}">${h.yieldOnMarket > 0 ? fmtPct(h.yieldOnMarket) : '-'}</td>
         <td class="num">${h.weight.toFixed(2)}%</td>
       </tr>
     `;
@@ -745,6 +782,8 @@ function renderHoldingsTab(snap) {
   const sumCost = list.reduce((s, h) => s + h.cost, 0);
   const sumPnL = list.reduce((s, h) => s + h.estPnL, 0);
   const sumRet = sumCost > 0 ? (sumPnL / sumCost) * 100 : 0;
+  const sumDiv = list.reduce((s, h) => s + (h.annualDividend || 0), 0);
+  const sumYield = sumVal > 0 ? (sumDiv / sumVal) * 100 : 0;
   const sumWeight = list.reduce((s, h) => s + h.weight, 0);
   const sumCls = signClass(sumPnL);
 
@@ -760,6 +799,9 @@ function renderHoldingsTab(snap) {
       <td class="num">${fmtMoney(sumCost)}</td>
       <td class="num ${sumCls}">${fmtMoney(sumPnL, true)}</td>
       <td class="num ${sumCls}">${fmtPct(sumRet, true)}</td>
+      <td class="num">-</td>
+      <td class="num ${sumDiv > 0 ? 'up' : ''}">${fmtMoney(sumDiv)}</td>
+      <td class="num">${fmtPct(sumYield)}</td>
       <td class="num">${sumWeight.toFixed(2)}%</td>
     </tr>
   `;
