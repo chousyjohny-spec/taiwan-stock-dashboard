@@ -1,16 +1,17 @@
 /**
- * Chart.js 4 圖表繪製模組（深色科技金融風 + 台股紅漲綠跌配色）
+ * Chart.js 4 圖表繪製模組（白色專業機構版 + 台股紅漲綠跌配色）
  */
 
 const PALETTE = [
-  '#d4a853', '#60a5fa', '#34d399', '#a78bfa', '#f59e0b',
-  '#38bdf8', '#fb7185', '#94a3b8', '#2dd4bf', '#c084fc',
+  '#1e3a8a', '#b4822c', '#0284c7', '#059669', '#7c3aed',
+  '#d97706', '#e11d48', '#475569', '#0d9488', '#4f46e5',
 ];
 
-const UP_COLOR = 'rgba(239, 68, 68, 0.84)';
-const DOWN_COLOR = 'rgba(16, 185, 129, 0.84)';
-const GRID_COLOR = 'rgba(148, 163, 184, 0.1)';
-const TICK_COLOR = '#94a3b8';
+const UP_COLOR = 'rgba(220, 38, 38, 0.84)';
+const DOWN_COLOR = 'rgba(5, 150, 105, 0.84)';
+const GRID_COLOR = 'rgba(15, 23, 42, 0.08)';
+const TICK_COLOR = '#475569';
+const LEGEND_COLOR = '#334155';
 
 const instances = new Map();
 
@@ -39,7 +40,7 @@ export function renderAllocationChart(canvas, holdings, privacyMask) {
       datasets: [{
         data: sorted.map((h) => h.marketValue),
         backgroundColor: sorted.map((_, i) => PALETTE[i % PALETTE.length]),
-        borderColor: '#111723',
+        borderColor: '#ffffff',
         borderWidth: 2,
       }],
     },
@@ -50,7 +51,7 @@ export function renderAllocationChart(canvas, holdings, privacyMask) {
       plugins: {
         legend: {
           position: 'right',
-          labels: { color: '#cbd5e1', boxWidth: 11, padding: 12, font: { size: 12 } },
+          labels: { color: LEGEND_COLOR, boxWidth: 11, padding: 12, font: { size: 12 } },
         },
         tooltip: {
           callbacks: {
@@ -114,7 +115,7 @@ export function renderPerformanceBarChart(canvas, holdings, mode, privacyMask) {
         },
         y: {
           grid: { display: false },
-          ticks: { color: '#e2e8f0', font: { size: 12 } },
+          ticks: { color: '#0f172a', font: { size: 12 } },
         },
       },
     },
@@ -130,8 +131,8 @@ export function renderHistoryChart(canvas, snapshots, mode, privacyMask) {
       {
         label: '總預估現值',
         data: snapshots.map((s) => s.summary.totalMarketValue),
-        borderColor: '#d4a853',
-        backgroundColor: 'rgba(212, 168, 83, 0.12)',
+        borderColor: '#1e3a8a',
+        backgroundColor: 'rgba(30, 58, 138, 0.1)',
         fill: true,
         tension: 0.25,
         pointRadius: 4,
@@ -139,7 +140,7 @@ export function renderHistoryChart(canvas, snapshots, mode, privacyMask) {
       {
         label: '總投入成本',
         data: snapshots.map((s) => s.summary.totalCost),
-        borderColor: '#64748b',
+        borderColor: '#94a3b8',
         borderDash: [5, 5],
         tension: 0.25,
         pointRadius: 3,
@@ -149,8 +150,8 @@ export function renderHistoryChart(canvas, snapshots, mode, privacyMask) {
     datasets = [{
       label: '總預估損益',
       data: snapshots.map((s) => s.summary.totalPnL),
-      borderColor: '#f87171',
-      backgroundColor: 'rgba(248, 113, 113, 0.12)',
+      borderColor: '#dc2626',
+      backgroundColor: 'rgba(220, 38, 38, 0.1)',
       fill: true,
       tension: 0.25,
       pointRadius: 4,
@@ -159,8 +160,8 @@ export function renderHistoryChart(canvas, snapshots, mode, privacyMask) {
     datasets = [{
       label: '總報酬率 (%)',
       data: snapshots.map((s) => s.summary.totalReturnRate),
-      borderColor: '#60a5fa',
-      backgroundColor: 'rgba(96, 165, 250, 0.12)',
+      borderColor: '#0284c7',
+      backgroundColor: 'rgba(2, 132, 199, 0.1)',
       fill: true,
       tension: 0.25,
       pointRadius: 4,
@@ -175,7 +176,7 @@ export function renderHistoryChart(canvas, snapshots, mode, privacyMask) {
       maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
       plugins: {
-        legend: { labels: { color: '#cbd5e1' } },
+        legend: { labels: { color: LEGEND_COLOR } },
         tooltip: {
           callbacks: {
             label(ctx) {
@@ -213,8 +214,8 @@ export function renderStockHistoryChart(canvas, series) {
         {
           label: '市價',
           data: series.map((p) => p.marketPrice),
-          borderColor: '#f87171',
-          backgroundColor: 'rgba(248, 113, 113, 0.12)',
+          borderColor: '#dc2626',
+          backgroundColor: 'rgba(220, 38, 38, 0.1)',
           fill: true,
           tension: 0.25,
           pointRadius: 4,
@@ -222,7 +223,7 @@ export function renderStockHistoryChart(canvas, series) {
         {
           label: '成交均價',
           data: series.map((p) => p.avgPrice),
-          borderColor: '#d4a853',
+          borderColor: '#1e3a8a',
           borderDash: [5, 4],
           tension: 0.25,
           pointRadius: 3,
@@ -234,7 +235,7 @@ export function renderStockHistoryChart(canvas, series) {
       maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
       plugins: {
-        legend: { labels: { color: '#cbd5e1' } },
+        legend: { labels: { color: LEGEND_COLOR } },
       },
       scales: {
         x: { grid: { color: GRID_COLOR }, ticks: { color: TICK_COLOR } },
