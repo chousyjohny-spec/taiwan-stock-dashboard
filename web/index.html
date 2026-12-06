@@ -72,7 +72,19 @@
           <select id="snapshot-select" class="terminal-select"></select>
         </div>
 
-        <button type="button" id="btn-cloud-sync" class="btn btn-cyan" title="觸發 Google Apps Script 檢查雲端新 CSV">
+        <div class="seg-group" id="price-mode-group" title="切換最新即時估價或 CSV 匯出當時價格">
+          <button type="button" class="seg-btn active" data-mode="live">⚡ 即時估價</button>
+          <button type="button" class="seg-btn" data-mode="csv">📄 CSV 原始</button>
+        </div>
+
+        <button type="button" id="btn-refresh-quotes" class="btn btn-cyan" title="立即向證交所 / Yahoo 抓取最新股價">
+          📈 更新股價
+        </button>
+        <label class="auto-quote-pill" title="盤中每 60 秒自動更新股價">
+          <input type="checkbox" id="auto-quote-toggle" checked />
+          <span>自動更新</span>
+        </label>
+        <button type="button" id="btn-cloud-sync" class="btn btn-ghost" title="觸發 Google Apps Script 檢查雲端新 CSV">
           🔄 同步雲端 CSV
         </button>
         <button type="button" id="btn-privacy" class="btn btn-ghost" title="隱藏／顯示所有金額">
