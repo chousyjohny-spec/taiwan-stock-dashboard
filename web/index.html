@@ -202,12 +202,13 @@
       <article class="panel-card">
         <div class="panel-header">
           <h2>最新持股速覽表</h2>
-          <span id="overview-table-meta" class="panel-tag">依現值由高到低</span>
+          <span id="overview-table-meta" class="panel-tag">同一標的多帳戶自動加總・依現值由高到低</span>
         </div>
         <div class="table-wrap">
           <table class="data-table" id="overview-quick-table">
             <thead>
               <tr>
+                <th>代碼</th>
                 <th>股票名稱</th>
                 <th>帳戶別</th>
                 <th class="num">股數</th>
@@ -235,7 +236,7 @@
               type="search"
               id="holdings-search"
               class="terminal-input search-input"
-              placeholder="搜尋股票名稱或交易別…"
+              placeholder="搜尋代碼、股票名稱或交易別…"
             />
             <div class="seg-group" id="holdings-filter-group">
               <button type="button" class="seg-btn active" data-filter="all">全部</button>
@@ -250,6 +251,7 @@
           <table class="data-table sortable" id="holdings-detail-table">
             <thead>
               <tr>
+                <th data-sort="code">代碼</th>
                 <th data-sort="name">股票名稱</th>
                 <th data-sort="account">帳戶別</th>
                 <th class="num" data-sort="shares">股數</th>
