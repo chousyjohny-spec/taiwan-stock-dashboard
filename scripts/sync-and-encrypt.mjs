@@ -261,6 +261,12 @@ function findHeaderIndex(headers, candidates, fallbackIdx) {
   return fallbackIdx;
 }
 
+function inferAccount(fileName, explicitAccount) {
+  if (explicitAccount && explicitAccount.trim()) return explicitAccount.trim();
+  if (/鉅亨|基金|anue/i.test(fileName || '')) return '鉅亨買基金';
+  return '證券台股';
+}
+
 function parseBrokerCsv(csvText, fileName, modifiedTime) {
   const grid = parseCsvGrid(csvText);
   if (grid.length < 2) {
@@ -287,6 +293,7 @@ function parseBrokerCsv(csvText, fileName, modifiedTime) {
     estPnL: findHeaderIndex(headers, ['預估損益', '未實現損益', '損益'], 8),
     returnRate: findHeaderIndex(headers, ['報酬率', '獲利率', '損益率'], 9),
     currency: findHeaderIndex(headers, ['幣別'], 10),
+    account: findHeaderIndex(headers, ['帳戶別', '帳戶', '券商'], -1),
   };
 
   const holdings = [];
@@ -325,6 +332,7 @@ function parseBrokerCsv(csvText, fileName, modifiedTime) {
       returnRate = Number(((estPnL / cost) * 100).toFixed(2));
     }
 
+    const explicitAcct = col.account !== -1 && col.account < r.length ? r[col.account] : '';
     holdings.push({
       name,
       shares,
@@ -337,6 +345,7 @@ function parseBrokerCsv(csvText, fileName, modifiedTime) {
       estPnL,
       returnRate,
       currency: (r[col.currency] || '台幣').trim(),
+      account: inferAccount(fileName, explicitAcct),
     });
   }
 
@@ -352,10 +361,12 @@ function parseBrokerCsv(csvText, fileName, modifiedTime) {
     (totalCost > 0 ? Number(((totalPnL / totalCost) * 100).toFixed(2)) : 0);
 
   const { iso, label } = extractSnapshotTime(fileName, modifiedTime);
+  const account = holdings[0]?.account || inferAccount(fileName, '');
 
   return {
     id: fileName,
     fileName,
+    account,
     snapshotTime: iso,
     dateLabel: label,
     holdings,
@@ -435,17 +446,21 @@ async function main() {
     }
   }
 
-  const incomingFiles = collectIncomingFiles();
+  const incomingFiles = collectIncomingFiles().filter((f) => !f.name.includes('的副本'));
   const snapshotMap = new Map();
   for (const snap of state.snapshots) {
-    snapshotMap.set(snap.fileName || snap.id, snap);
+    if ((snap.fileName || '').includes('的副本')) continue;
+    const acct = snap.account || inferAccount(snap.fileName, '');
+    const key = `${acct}|${snap.snapshotTime}`;
+    snapshotMap.set(key, { ...snap, account: acct });
   }
 
   let addedOrUpdated = 0;
   for (const item of incomingFiles) {
     const csvText = decodeCsvBuffer(item.buffer);
     const parsed = parseBrokerCsv(csvText, item.name, item.modifiedTime);
-    snapshotMap.set(parsed.fileName, parsed);
+    const key = `${parsed.account}|${parsed.snapshotTime}`;
+    snapshotMap.set(key, parsed);
     addedOrUpdated++;
   }
 
@@ -457,9 +472,12 @@ async function main() {
     return (a.fileName || '').localeCompare(b.fileName || '');
   });
 
-  // 取得最新一期持股名稱清單，並以全市場批次 API 更新加密收盤報價（不輸出任何個股名稱至公開 log）
-  const latestSnap = mergedSnapshots[mergedSnapshots.length - 1];
-  const holdingNames = latestSnap ? latestSnap.holdings.map((h) => h.name) : [];
+  // 取得最新一期（跨所有帳戶）持股名稱清單，並以全市場批次 API 更新加密收盤報價
+  const latestByAcct = new Map();
+  for (const snap of mergedSnapshots) {
+    latestByAcct.set(snap.account || '證券台股', snap);
+  }
+  const holdingNames = Array.from(latestByAcct.values()).flatMap((s) => s.holdings.map((h) => h.name));
   const bulkQuotes = await fetchBulkMarketQuotes(holdingNames);
 
   // 若仍為空殼且完全沒有新檔與 webhook，不強制覆寫空殼
