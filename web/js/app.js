@@ -1,0 +1,711 @@
+import { decryptPortfolio } from './crypto.js';
+import { decodeCsvFile, parseBrokerCsvText, exportSnapshotCsvBom } from './csv-parser.js';
+import {
+  destroyAllCharts,
+  renderAllocationChart,
+  renderPerformanceBarChart,
+  renderHistoryChart,
+  renderStockHistoryChart,
+} from './charts.js';
+
+const STORAGE_PWD_KEY = 'tw_portfolio_pwd_v1';
+const ENC_DATA_URL = './data/portfolio.enc.json';
+
+const state = {
+  mode: 'locked', // 'locked' | 'cloud' | 'offline'
+  password: '',
+  encMeta: null,
+  updatedAt: null,
+  syncWebhookUrl: '',
+  snapshots: [],
+  selectedIndex: 0,
+  activeTab: 'overview',
+  privacyMask: false,
+  barMode: 'pnl',       // 'pnl' | 'return'
+  lineMode: 'valueCost', // 'valueCost' | 'pnl' | 'return'
+  holdingsSearch: '',
+  holdingsFilter: 'all', // 'all' | 'gain' | 'loss'
+  sortKey: 'marketValue',
+  sortAsc: false,
+  selectedStock: '',
+  pollTimer: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function fmtMoney(val, showSign = false) {
+  if (state.privacyMask) return '••••••';
+  const n = Math.round(Number(val) || 0);
+  const absStr = Math.abs(n).toLocaleString('zh-TW');
+  if (n < 0) return `-NT$ ${absStr}`;
+  if (showSign && n > 0) return `+NT$ ${absStr}`;
+  return `NT$ ${absStr}`;
+}
+
+function fmtNum(val, digits = 0, showSign = false) {
+  const n = Number(val) || 0;
+  const formatted = Math.abs(n).toLocaleString('zh-TW', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+  if (n < 0) return `-${formatted}`;
+  if (showSign && n > 0) return `+${formatted}`;
+  return formatted;
+}
+
+function fmtPct(val, showSign = false) {
+  const n = Number(val) || 0;
+  const absStr = Math.abs(n).toFixed(2);
+  if (n < 0) return `-${absStr}%`;
+  if (showSign && n > 0) return `+${absStr}%`;
+  return `${absStr}%`;
+}
+
+function signClass(val) {
+  const n = Number(val) || 0;
+  if (n > 0) return 'up';
+  if (n < 0) return 'down';
+  return '';
+}
+
+function showBanner(msg, isError = false) {
+  const el = $('sync-banner');
+  el.textContent = msg;
+  el.classList.toggle('error', isError);
+  el.classList.remove('hidden');
+}
+
+function hideBanner() {
+  $('sync-banner').classList.add('hidden');
+}
+
+async function fetchEncryptedJson() {
+  const resp = await fetch(`${ENC_DATA_URL}?t=${Date.now()}`, { cache: 'no-store' });
+  if (!resp.ok) throw new Error(`讀取加密檔案失敗 (${resp.status})`);
+  return resp.json();
+}
+
+async function initLockScreen() {
+  try {
+    const enc = await fetchEncryptedJson();
+    state.encMeta = enc;
+    if (enc.empty) {
+      $('enc-status-box').textContent = '狀態：等待首次雲端同步（目前為安全空殼，可使用下方本機載入 CSV 預覽）。';
+    } else {
+      const updated = enc.updatedAt ? new Date(enc.updatedAt).toLocaleString('zh-TW') : '-';
+      const cnt = enc.snapshotCount ?? '?';
+      $('enc-status-box').textContent = `狀態：已就緒・加密快照 ${cnt} 期（最後更新 ${updated}）`;
+    }
+
+    const savedPwd = localStorage.getItem(STORAGE_PWD_KEY);
+    if (savedPwd && !enc.empty) {
+      $('password-input').value = savedPwd;
+      $('remember-device').checked = true;
+      await attemptUnlock(savedPwd, true);
+    }
+  } catch (err) {
+    $('enc-status-box').textContent = `狀態：無法讀取雲端資料（${err.message}），可直接載入本機 CSV 預覽。`;
+  }
+}
+
+async function attemptUnlock(password, remember) {
+  const errEl = $('unlock-error');
+  errEl.classList.add('hidden');
+  $('btn-unlock').disabled = true;
+  $('btn-unlock').textContent = '解密中…';
+
+  try {
+    const enc = await fetchEncryptedJson();
+    const decrypted = await decryptPortfolio(enc, password);
+    if (!Array.isArray(decrypted.snapshots)) {
+      decrypted.snapshots = [];
+    }
+
+    state.mode = 'cloud';
+    state.password = password;
+    state.updatedAt = decrypted.updatedAt || enc.updatedAt;
+    state.syncWebhookUrl = decrypted.syncWebhookUrl || '';
+    state.snapshots = decrypted.snapshots;
+    state.selectedIndex = Math.max(0, state.snapshots.length - 1);
+
+    if (remember) {
+      localStorage.setItem(STORAGE_PWD_KEY, password);
+    } else {
+      localStorage.removeItem(STORAGE_PWD_KEY);
+    }
+
+    enterDashboard();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+    localStorage.removeItem(STORAGE_PWD_KEY);
+  } finally {
+    $('btn-unlock').disabled = false;
+    $('btn-unlock').textContent = '🔓 解鎖終端';
+  }
+}
+
+function enterDashboard() {
+  $('lock-screen').classList.add('hidden');
+  $('dashboard-view').classList.remove('hidden');
+  renderAll();
+}
+
+function lockTerminal() {
+  stopPolling();
+  destroyAllCharts();
+  localStorage.removeItem(STORAGE_PWD_KEY);
+  state.mode = 'locked';
+  state.password = '';
+  state.snapshots = [];
+  state.syncWebhookUrl = '';
+  $('password-input').value = '';
+  $('remember-device').checked = false;
+  hideBanner();
+  $('dashboard-view').classList.add('hidden');
+  $('lock-screen').classList.remove('hidden');
+}
+
+function stopPolling() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+async function triggerCloudSync() {
+  if (!state.syncWebhookUrl) {
+    showBanner('尚未設定雲端同步端點（SYNC_WEBHOOK_URL），請先依 README 完成 GitHub Secret 與 Apps Script 部署。', true);
+    return;
+  }
+
+  const btn = $('btn-cloud-sync');
+  btn.disabled = true;
+  showBanner('正在呼叫 Google Apps Script 檢查雲端硬碟新 CSV…');
+
+  try {
+    const resp = await fetch(state.syncWebhookUrl, { method: 'GET' });
+    const res = await resp.json();
+
+    if (!res.ok) {
+      throw new Error(res.error || 'Apps Script 回傳失敗');
+    }
+
+    if (!res.dispatched) {
+      showBanner('雲端硬碟目前沒有新的 CSV 檔案（資料已是最新）。');
+      btn.disabled = false;
+      return;
+    }
+
+    showBanner(`已偵測到 ${res.fileCount} 份新 CSV（${res.batchCount} 批），GitHub Actions 正在加密並更新網頁，每 5 秒自動檢查…`);
+    const prevUpdatedAt = state.updatedAt;
+    let attempts = 0;
+    const maxAttempts = 36; // 最長輪詢 3 分鐘
+
+    stopPolling();
+    state.pollTimer = setInterval(async () => {
+      attempts++;
+      try {
+        const enc = await fetchEncryptedJson();
+        if (enc.updatedAt && enc.updatedAt !== prevUpdatedAt && !enc.empty) {
+          stopPolling();
+          const decrypted = await decryptPortfolio(enc, state.password);
+          state.updatedAt = decrypted.updatedAt || enc.updatedAt;
+          state.syncWebhookUrl = decrypted.syncWebhookUrl || state.syncWebhookUrl;
+          state.snapshots = decrypted.snapshots || [];
+          state.selectedIndex = Math.max(0, state.snapshots.length - 1);
+          renderAll();
+          showBanner(`✅ 雲端同步完成！已載入最新快照（共 ${state.snapshots.length} 期）。`);
+          btn.disabled = false;
+          return;
+        }
+      } catch {
+        // 繼續下一次輪詢
+      }
+
+      if (attempts >= maxAttempts) {
+        stopPolling();
+        showBanner('等待 GitHub Pages 更新逾時（超過 3 分鐘），請稍後手動重新整理頁面查看。', true);
+        btn.disabled = false;
+      }
+    }, 5000);
+  } catch (err) {
+    showBanner(`同步失敗：${err.message}`, true);
+    btn.disabled = false;
+  }
+}
+
+async function handleLocalCsvFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (files.length === 0) return;
+
+  try {
+    const map = new Map();
+    for (const s of state.snapshots) {
+      map.set(s.fileName || s.id, s);
+    }
+
+    for (const file of files) {
+      const text = await decodeCsvFile(file);
+      const parsed = parseBrokerCsvText(text, file.name, file.lastModified);
+      map.set(parsed.fileName, parsed);
+    }
+
+    const merged = Array.from(map.values()).sort((a, b) => {
+      const tA = new Date(a.snapshotTime).getTime() || 0;
+      const tB = new Date(b.snapshotTime).getTime() || 0;
+      return tA !== tB ? tA - tB : (a.fileName || '').localeCompare(b.fileName || '');
+    });
+
+    if (state.mode === 'locked') state.mode = 'offline';
+    state.snapshots = merged;
+    state.selectedIndex = Math.max(0, merged.length - 1);
+    enterDashboard();
+    showBanner(`📂 已載入 ${files.length} 份本機 CSV，目前共 ${merged.length} 期快照（僅於瀏覽器記憶體預覽）。`);
+  } catch (err) {
+    alert(`CSV 解析失敗：${err.message}`);
+  }
+}
+
+function currentSnapshot() {
+  if (state.snapshots.length === 0) return null;
+  return state.snapshots[state.selectedIndex] || state.snapshots[state.snapshots.length - 1];
+}
+
+function renderAll() {
+  const snap = currentSnapshot();
+
+  // Topbar meta & snapshot selector
+  const modeLabel = state.mode === 'offline' ? '本機離線預覽模式' : '雲端 AES-256-GCM 加密模式';
+  const updText = state.updatedAt ? `・更新於 ${new Date(state.updatedAt).toLocaleString('zh-TW')}` : '';
+  $('sync-meta-line').textContent = `${modeLabel}${updText}`;
+
+  const sel = $('snapshot-select');
+  sel.innerHTML = '';
+  if (state.snapshots.length === 0) {
+    const opt = document.createElement('option');
+    opt.textContent = '尚無快照資料';
+    sel.appendChild(opt);
+  } else {
+    for (let i = state.snapshots.length - 1; i >= 0; i--) {
+      const s = state.snapshots[i];
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = `${s.dateLabel} (${s.holdings.length}檔)`;
+      if (i === state.selectedIndex) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+
+  $('btn-cloud-sync').classList.toggle('hidden', state.mode === 'offline');
+  $('btn-export-csv').disabled = !snap;
+  $('btn-privacy').classList.toggle('active', state.privacyMask);
+  $('btn-privacy').textContent = state.privacyMask ? '🙈 顯示金額' : '👁️ 隱私遮罩';
+
+  if (!snap) {
+    renderEmptyKpis();
+    destroyAllCharts();
+    return;
+  }
+
+  renderKpis(snap);
+  renderOverviewTab(snap);
+  renderHoldingsTab(snap);
+  renderDiffTab();
+  renderStockHistoryTab();
+}
+
+function renderEmptyKpis() {
+  ['kpi-market-value', 'kpi-cost', 'kpi-pnl', 'kpi-winloss', 'kpi-top-name'].forEach((id) => {
+    $(id).textContent = '-';
+  });
+  ['kpi-market-sub', 'kpi-cost-sub', 'kpi-return', 'kpi-best', 'kpi-top-share'].forEach((id) => {
+    $(id).textContent = '尚無資料';
+  });
+}
+
+function renderKpis(snap) {
+  const { totalMarketValue, totalCost, totalPnL, totalReturnRate } = snap.summary;
+  const holdings = snap.holdings;
+
+  $('kpi-market-value').textContent = fmtMoney(totalMarketValue);
+  $('kpi-market-sub').textContent = `快照時間：${snap.dateLabel}`;
+
+  $('kpi-cost').textContent = fmtMoney(totalCost);
+  $('kpi-cost-sub').textContent = `共 ${holdings.length} 檔持股部位`;
+
+  const pnlEl = $('kpi-pnl');
+  pnlEl.textContent = fmtMoney(totalPnL, true);
+  pnlEl.className = `kpi-value tabular ${signClass(totalPnL)}`;
+
+  const retEl = $('kpi-return');
+  retEl.textContent = `報酬率 ${fmtPct(totalReturnRate, true)}`;
+  retEl.className = `kpi-sub tabular ${signClass(totalReturnRate)}`;
+
+  const wins = holdings.filter((h) => h.estPnL > 0).length;
+  const losses = holdings.filter((h) => h.estPnL < 0).length;
+  $('kpi-winloss').textContent = `${wins} 勝 / ${losses} 負`;
+
+  const best = [...holdings].sort((a, b) => b.estPnL - a.estPnL)[0];
+  $('kpi-best').textContent = best
+    ? `最佳：${best.name} (${fmtMoney(best.estPnL, true)})`
+    : '-';
+
+  const top = [...holdings].sort((a, b) => b.marketValue - a.marketValue)[0];
+  $('kpi-top-name').textContent = top ? top.name : '-';
+  const topPct = top && totalMarketValue > 0 ? (top.marketValue / totalMarketValue) * 100 : 0;
+  $('kpi-top-share').textContent = top ? `佔比 ${topPct.toFixed(2)}% (${fmtMoney(top.marketValue)})` : '-';
+}
+
+function renderOverviewTab(snap) {
+  renderAllocationChart($('chart-allocation'), snap.holdings, state.privacyMask);
+  renderPerformanceBarChart($('chart-bar'), snap.holdings, state.barMode, state.privacyMask);
+  renderHistoryChart($('chart-history'), state.snapshots, state.lineMode, state.privacyMask);
+
+  const totalVal = snap.summary.totalMarketValue || snap.holdings.reduce((s, h) => s + h.marketValue, 0);
+  const sorted = [...snap.holdings].sort((a, b) => b.marketValue - a.marketValue);
+  const tbody = $('overview-quick-table').querySelector('tbody');
+  tbody.innerHTML = sorted.map((h) => {
+    const weight = totalVal > 0 ? (h.marketValue / totalVal) * 100 : 0;
+    const cls = signClass(h.estPnL);
+    return `
+      <tr>
+        <td><strong>${esc(h.name)}</strong></td>
+        <td class="num">${fmtNum(h.shares)}</td>
+        <td class="num">${fmtNum(h.marketPrice, 2)}</td>
+        <td class="num">${fmtMoney(h.marketValue)}</td>
+        <td class="num">${weight.toFixed(2)}%</td>
+        <td class="num ${cls}">${fmtMoney(h.estPnL, true)}</td>
+        <td class="num ${cls}">${fmtPct(h.returnRate, true)}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderHoldingsTab(snap) {
+  const totalVal = snap.summary.totalMarketValue || snap.holdings.reduce((s, h) => s + h.marketValue, 0);
+  const query = state.holdingsSearch.trim().toLowerCase();
+
+  let list = snap.holdings.map((h) => ({
+    ...h,
+    weight: totalVal > 0 ? (h.marketValue / totalVal) * 100 : 0,
+  }));
+
+  if (query) {
+    list = list.filter(
+      (h) => h.name.toLowerCase().includes(query) || h.tradeType.toLowerCase().includes(query)
+    );
+  }
+  if (state.holdingsFilter === 'gain') {
+    list = list.filter((h) => h.estPnL > 0);
+  } else if (state.holdingsFilter === 'loss') {
+    list = list.filter((h) => h.estPnL < 0);
+  }
+
+  const key = state.sortKey;
+  const dir = state.sortAsc ? 1 : -1;
+  list.sort((a, b) => {
+    const va = a[key];
+    const vb = b[key];
+    if (typeof va === 'string') return va.localeCompare(vb, 'zh-Hant') * dir;
+    return (va - vb) * dir;
+  });
+
+  $('holdings-count-tag').textContent = `顯示 ${list.length} / ${snap.holdings.length} 檔`;
+
+  // 更新排序指標箭頭
+  const ths = $('holdings-detail-table').querySelectorAll('thead th[data-sort]');
+  ths.forEach((th) => {
+    const base = th.dataset.label || th.textContent.replace(/[▲▼\s]+$/g, '');
+    th.dataset.label = base;
+    if (th.dataset.sort === state.sortKey) {
+      th.textContent = `${base} ${state.sortAsc ? '▲' : '▼'}`;
+    } else {
+      th.textContent = base;
+    }
+  });
+
+  const tbody = $('holdings-detail-table').querySelector('tbody');
+  tbody.innerHTML = list.map((h) => {
+    const cls = signClass(h.estPnL);
+    return `
+      <tr>
+        <td><strong>${esc(h.name)}</strong></td>
+        <td class="num">${fmtNum(h.shares)}</td>
+        <td>${esc(h.tradeType)}</td>
+        <td class="num">${fmtNum(h.avgPrice, 2)}</td>
+        <td class="num">${fmtNum(h.marketPrice, 2)}</td>
+        <td class="num">${fmtMoney(h.marketValue)}</td>
+        <td class="num">${fmtMoney(h.cost)}</td>
+        <td class="num ${cls}">${fmtMoney(h.estPnL, true)}</td>
+        <td class="num ${cls}">${fmtPct(h.returnRate, true)}</td>
+        <td class="num">${h.weight.toFixed(2)}%</td>
+      </tr>
+    `;
+  }).join('');
+
+  const sumVal = list.reduce((s, h) => s + h.marketValue, 0);
+  const sumCost = list.reduce((s, h) => s + h.cost, 0);
+  const sumPnL = list.reduce((s, h) => s + h.estPnL, 0);
+  const sumRet = sumCost > 0 ? (sumPnL / sumCost) * 100 : 0;
+  const sumWeight = list.reduce((s, h) => s + h.weight, 0);
+  const sumCls = signClass(sumPnL);
+
+  $('holdings-detail-table').querySelector('tfoot').innerHTML = `
+    <tr>
+      <td>篩選合計</td>
+      <td class="num">-</td>
+      <td>-</td>
+      <td class="num">-</td>
+      <td class="num">-</td>
+      <td class="num">${fmtMoney(sumVal)}</td>
+      <td class="num">${fmtMoney(sumCost)}</td>
+      <td class="num ${sumCls}">${fmtMoney(sumPnL, true)}</td>
+      <td class="num ${sumCls}">${fmtPct(sumRet, true)}</td>
+      <td class="num">${sumWeight.toFixed(2)}%</td>
+    </tr>
+  `;
+}
+
+function renderDiffTab() {
+  const idx = state.selectedIndex;
+  const curr = state.snapshots[idx];
+  const prev = idx > 0 ? state.snapshots[idx - 1] : null;
+
+  if (!curr || !prev) {
+    $('diff-period-label').textContent = curr ? `目前僅有 ${curr.dateLabel} 單期快照` : '-';
+    $('diff-badges').innerHTML = '';
+    $('diff-empty-state').classList.remove('hidden');
+    $('diff-table-wrap').classList.add('hidden');
+    return;
+  }
+
+  $('diff-empty-state').classList.add('hidden');
+  $('diff-table-wrap').classList.remove('hidden');
+  $('diff-period-label').textContent = `前期：${prev.dateLabel}  →  本期：${curr.dateLabel}`;
+
+  const prevMap = new Map(prev.holdings.map((h) => [h.name, h]));
+  const currMap = new Map(curr.holdings.map((h) => [h.name, h]));
+  const allNames = Array.from(new Set([...currMap.keys(), ...prevMap.keys()]));
+
+  const counts = { new: 0, add: 0, reduce: 0, exit: 0, hold: 0 };
+  const rows = allNames.map((name) => {
+    const p = prevMap.get(name);
+    const c = currMap.get(name);
+    const pShares = p ? p.shares : 0;
+    const cShares = c ? c.shares : 0;
+    const dShares = cShares - pShares;
+    const dVal = (c ? c.marketValue : 0) - (p ? p.marketValue : 0);
+    const dPnL = (c ? c.estPnL : 0) - (p ? p.estPnL : 0);
+
+    let statusKey = 'hold';
+    let statusLabel = '持股不變';
+    let badgeCls = 'badge-hold';
+
+    if (!p && c) {
+      statusKey = 'new'; statusLabel = '新增買進'; badgeCls = 'badge-new';
+    } else if (p && !c) {
+      statusKey = 'exit'; statusLabel = '已出清'; badgeCls = 'badge-exit';
+    } else if (dShares > 0) {
+      statusKey = 'add'; statusLabel = '加碼'; badgeCls = 'badge-add';
+    } else if (dShares < 0) {
+      statusKey = 'reduce'; statusLabel = '減碼'; badgeCls = 'badge-reduce';
+    }
+    counts[statusKey]++;
+
+    return { name, statusKey, statusLabel, badgeCls, pShares, cShares, dShares, dVal, dPnL };
+  });
+
+  const order = { new: 0, add: 1, reduce: 2, exit: 3, hold: 4 };
+  rows.sort((a, b) => order[a.statusKey] - order[b.statusKey] || Math.abs(b.dVal) - Math.abs(a.dVal));
+
+  $('diff-badges').innerHTML = `
+    <span class="badge badge-new">新增 ${counts.new}</span>
+    <span class="badge badge-add">加碼 ${counts.add}</span>
+    <span class="badge badge-reduce">減碼 ${counts.reduce}</span>
+    <span class="badge badge-exit">已出清 ${counts.exit}</span>
+    <span class="badge badge-hold">不變 ${counts.hold}</span>
+  `;
+
+  $('diff-table').querySelector('tbody').innerHTML = rows.map((r) => `
+    <tr>
+      <td><strong>${esc(r.name)}</strong></td>
+      <td><span class="badge ${r.badgeCls}">${r.statusLabel}</span></td>
+      <td class="num">${fmtNum(r.pShares)}</td>
+      <td class="num">${fmtNum(r.cShares)}</td>
+      <td class="num ${signClass(r.dShares)}">${fmtNum(r.dShares, 0, true)}</td>
+      <td class="num ${signClass(r.dVal)}">${fmtMoney(r.dVal, true)}</td>
+      <td class="num ${signClass(r.dPnL)}">${fmtMoney(r.dPnL, true)}</td>
+    </tr>
+  `).join('');
+}
+
+function renderStockHistoryTab() {
+  const namesSet = new Set();
+  for (const s of state.snapshots) {
+    for (const h of s.holdings) namesSet.add(h.name);
+  }
+  const names = Array.from(namesSet);
+  if (names.length === 0) return;
+
+  if (!state.selectedStock || !namesSet.has(state.selectedStock)) {
+    state.selectedStock = names[0];
+  }
+
+  const sel = $('stock-history-select');
+  sel.innerHTML = names.map((n) => `<option value="${esc(n)}" ${n === state.selectedStock ? 'selected' : ''}>${esc(n)}</option>`).join('');
+
+  $('stock-chips').innerHTML = names.map((n) => `
+    <button type="button" class="chip-btn ${n === state.selectedStock ? 'active' : ''}" data-stock="${esc(n)}">${esc(n)}</button>
+  `).join('');
+
+  const series = [];
+  for (const s of state.snapshots) {
+    const found = s.holdings.find((h) => h.name === state.selectedStock);
+    if (found) {
+      series.push({ dateLabel: s.dateLabel, ...found });
+    }
+  }
+
+  renderStockHistoryChart($('chart-stock-history'), series);
+
+  $('stock-history-table').querySelector('tbody').innerHTML = [...series].reverse().map((p) => {
+    const cls = signClass(p.estPnL);
+    return `
+      <tr>
+        <td class="tabular">${esc(p.dateLabel)}</td>
+        <td class="num">${fmtNum(p.shares)}</td>
+        <td class="num">${fmtNum(p.avgPrice, 2)}</td>
+        <td class="num">${fmtNum(p.marketPrice, 2)}</td>
+        <td class="num">${fmtMoney(p.cost)}</td>
+        <td class="num">${fmtMoney(p.marketValue)}</td>
+        <td class="num ${cls}">${fmtMoney(p.estPnL, true)}</td>
+        <td class="num ${cls}">${fmtPct(p.returnRate, true)}</td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function bindEvents() {
+  $('unlock-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pwd = $('password-input').value;
+    if (!pwd) return;
+    await attemptUnlock(pwd, $('remember-device').checked);
+  });
+
+  $('btn-lock-preview-csv').addEventListener('click', () => $('csv-file-input').click());
+  $('btn-import-csv').addEventListener('click', () => $('csv-file-input').click());
+
+  $('csv-file-input').addEventListener('change', async (e) => {
+    await handleLocalCsvFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  $('snapshot-select').addEventListener('change', (e) => {
+    state.selectedIndex = Number(e.target.value) || 0;
+    renderAll();
+  });
+
+  $('btn-cloud-sync').addEventListener('click', triggerCloudSync);
+
+  $('btn-privacy').addEventListener('click', () => {
+    state.privacyMask = !state.privacyMask;
+    renderAll();
+  });
+
+  $('btn-export-csv').addEventListener('click', () => {
+    const snap = currentSnapshot();
+    if (snap) exportSnapshotCsvBom(snap);
+  });
+
+  $('btn-lock').addEventListener('click', lockTerminal);
+
+  // Tabs
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.tab;
+      state.activeTab = target;
+      document.querySelectorAll('.tab-btn').forEach((b) => {
+        const active = b.dataset.tab === target;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      document.querySelectorAll('.tab-panel').forEach((p) => {
+        p.classList.toggle('hidden', p.id !== `tab-${target}`);
+      });
+    });
+  });
+
+  // Chart toggles
+  $('bar-mode-group').addEventListener('click', (e) => {
+    const btn = e.target.closest('.seg-btn');
+    if (!btn) return;
+    state.barMode = btn.dataset.mode;
+    $('bar-mode-group').querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    const snap = currentSnapshot();
+    if (snap) renderPerformanceBarChart($('chart-bar'), snap.holdings, state.barMode, state.privacyMask);
+  });
+
+  $('line-mode-group').addEventListener('click', (e) => {
+    const btn = e.target.closest('.seg-btn');
+    if (!btn) return;
+    state.lineMode = btn.dataset.mode;
+    $('line-mode-group').querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    renderHistoryChart($('chart-history'), state.snapshots, state.lineMode, state.privacyMask);
+  });
+
+  // Holdings search, filter & sort
+  $('holdings-search').addEventListener('input', (e) => {
+    state.holdingsSearch = e.target.value;
+    const snap = currentSnapshot();
+    if (snap) renderHoldingsTab(snap);
+  });
+
+  $('holdings-filter-group').addEventListener('click', (e) => {
+    const btn = e.target.closest('.seg-btn');
+    if (!btn) return;
+    state.holdingsFilter = btn.dataset.filter;
+    $('holdings-filter-group').querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    const snap = currentSnapshot();
+    if (snap) renderHoldingsTab(snap);
+  });
+
+  $('holdings-detail-table').querySelector('thead').addEventListener('click', (e) => {
+    const th = e.target.closest('th[data-sort]');
+    if (!th) return;
+    const key = th.dataset.sort;
+    if (state.sortKey === key) {
+      state.sortAsc = !state.sortAsc;
+    } else {
+      state.sortKey = key;
+      state.sortAsc = key === 'name' || key === 'tradeType';
+    }
+    const snap = currentSnapshot();
+    if (snap) renderHoldingsTab(snap);
+  });
+
+  // Stock history selection
+  $('stock-history-select').addEventListener('change', (e) => {
+    state.selectedStock = e.target.value;
+    renderStockHistoryTab();
+  });
+
+  $('stock-chips').addEventListener('click', (e) => {
+    const chip = e.target.closest('.chip-btn');
+    if (!chip) return;
+    state.selectedStock = chip.dataset.stock;
+    renderStockHistoryTab();
+  });
+}
+
+bindEvents();
+initLockScreen();
