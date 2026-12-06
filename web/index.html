@@ -68,6 +68,13 @@
 
       <div class="topbar-controls">
         <div class="select-wrap">
+          <label for="account-select" class="sr-only">選擇帳戶</label>
+          <select id="account-select" class="terminal-select">
+            <option value="all">全部帳戶合併</option>
+          </select>
+        </div>
+
+        <div class="select-wrap">
           <label for="snapshot-select" class="sr-only">選擇快照日期</label>
           <select id="snapshot-select" class="terminal-select"></select>
         </div>
@@ -196,6 +203,7 @@
             <thead>
               <tr>
                 <th>股票名稱</th>
+                <th>帳戶別</th>
                 <th class="num">股數</th>
                 <th class="num">市價</th>
                 <th class="num">現值</th>
@@ -235,6 +243,7 @@
             <thead>
               <tr>
                 <th data-sort="name">股票名稱</th>
+                <th data-sort="account">帳戶別</th>
                 <th class="num" data-sort="shares">股數</th>
                 <th data-sort="tradeType">交易別</th>
                 <th class="num" data-sort="avgPrice">成交均價</th>
