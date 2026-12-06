@@ -80,6 +80,16 @@ export const DIVIDEND_BASELINES = {
       { exDate: '2026-06-16', amount: 7.80 },
     ],
   },
+  '00713': {
+    freqLabel: '季配',
+    periods: 4,
+    payouts: [
+      { exDate: '2026-03-20', amount: 0.78 },
+      { exDate: '2026-06-22', amount: 1.00 },
+      { exDate: '2026-09-21', amount: 1.25 },
+      { exDate: '2026-12-21', amount: 1.25 },
+    ],
+  },
 };
 
 export function computeHoldingDividend(holding, code, liveQuote) {
