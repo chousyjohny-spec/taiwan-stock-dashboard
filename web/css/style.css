@@ -664,6 +664,31 @@ body {
 .badge-exit { background: #f1f5f9; color: #475569; }
 .badge-hold { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
 
+.acct-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.code-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-navy);
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  letter-spacing: 0.02em;
+}
+
+.code-empty {
+  color: #94a3b8;
+  font-size: 12px;
+}
+
 .div-pill {
   display: inline-block;
   margin-right: 5px;
@@ -750,4 +775,4 @@ body {
   .topbar-controls .terminal-select {
     width: 100%;
   }
-}
+  }
