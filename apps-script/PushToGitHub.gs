@@ -1,11 +1,13 @@
 /**
- * 台股投資組合互動追蹤儀表板 — Google Apps Script 自動推送腳本（方案 B）
+ * 台股投資組合互動儀表板 — Google Apps Script 自動推送與即時報價端點（方案 B+）
  *
  * 功能：
  * 1. 監控指定 Google Drive 資料夾內所有 .csv 檔案，以 Base64 編碼分批（每批 < 40KB）
  *    透過 GitHub repository_dispatch (event_type: "csv_sync") 推送至 GitHub Actions。
- * 2. 提供 doGet(e) 網頁應用程式端點（驗證 ?key=<SYNC_KEY>，絕不回傳任何持股個資），
- *    供前端儀表板「🔄 同步雲端 CSV」一鍵觸發。
+ * 2. 提供 doGet(e) 網頁應用程式端點（驗證 ?key=<SYNC_KEY>）：
+ *    - 預設 action=sync：觸發檢查並推送雲端硬碟新 CSV。
+ *    - action=quotes&codes=2330,00878,...&names=台積電,...：透過證交所 MIS / Yahoo Finance / TWSE OpenAPI
+ *      即時抓取最新股價（不回傳任何個人持股部位，含 30 秒快取避免頻率過高）。
  *
  * 預設 Google Drive 資料夾 ID 已填入您的「證券」資料夾：
  * 19dI0en945YtF3HP1iL3Y19G2kx5Bs-rl
@@ -14,18 +16,13 @@
 const DEFAULT_DRIVE_FOLDER_ID = '19dI0en945YtF3HP1iL3Y19G2kx5Bs-rl';
 const MAX_BATCH_BYTES = 36000; // 保留安全餘裕，確保整批 JSON Payload < 40KB
 
-/**
- * 【首次設定請先編輯並執行一次】
- * 將您的 GitHub 帳號、Repo 名稱與 Fine-grained Token 寫入 Script Properties。
- * 建議完成後把下方 Token 改回空字串再儲存，避免明文留在編輯器。
- */
 function saveConfigOnce() {
   const props = PropertiesService.getScriptProperties();
 
   const config = {
     GITHUB_OWNER: 'chousyjohny-spec',
-    GITHUB_REPO: 'taiwan-stock-dashboard',     // 您的 GitHub Repo 名稱
-    GITHUB_TOKEN: 'github_pat_XXXXXXXXXXXXX',  // 僅勾選 Contents: Read and write 的 Fine-grained Token
+    GITHUB_REPO: 'taiwan-stock-dashboard',
+    GITHUB_TOKEN: 'github_pat_XXXXXXXXXXXXX',
     DRIVE_FOLDER_ID: DEFAULT_DRIVE_FOLDER_ID,
   };
 
@@ -42,10 +39,6 @@ function saveConfigOnce() {
   Logger.log('✅ 設定已儲存至 Script Properties！SYNC_KEY 已就緒。');
 }
 
-/**
- * 產生或重設隨機 SYNC_KEY（用於網頁一鍵同步驗證）
- * 執行後請在紀錄中複製完整 Webhook URL，填入 GitHub Secret：SYNC_WEBHOOK_URL
- */
 function initSyncKey() {
   const props = PropertiesService.getScriptProperties();
   const rawBytes = [];
@@ -71,23 +64,14 @@ function initSyncKey() {
   return syncKey;
 }
 
-/**
- * 僅推送尚未同步過的新 CSV 檔案到 GitHub
- */
 function syncNewCsvToGitHub() {
   return syncCsvFilesInternal_(false);
 }
 
-/**
- * 強制重新推送資料夾內所有 CSV 檔案（用於首次建置或重建歷史）
- */
 function pushAllCsvToGitHub() {
   return syncCsvFilesInternal_(true);
 }
 
-/**
- * 開啟每 15 分鐘自動同步排程
- */
 function enableAutoSyncEvery15Min() {
   disableAutoSync();
   ScriptApp.newTrigger('syncNewCsvToGitHub')
@@ -97,9 +81,6 @@ function enableAutoSyncEvery15Min() {
   Logger.log('⏰ 已啟用每 15 分鐘自動檢查並推送新 CSV');
 }
 
-/**
- * 開啟每小時自動同步排程
- */
 function enableAutoSyncHourly() {
   disableAutoSync();
   ScriptApp.newTrigger('syncNewCsvToGitHub')
@@ -109,9 +90,6 @@ function enableAutoSyncHourly() {
   Logger.log('⏰ 已啟用每小時自動檢查並推送新 CSV');
 }
 
-/**
- * 關閉所有自動同步排程
- */
 function disableAutoSync() {
   const triggers = ScriptApp.getProjectTriggers();
   for (const t of triggers) {
@@ -123,8 +101,9 @@ function disableAutoSync() {
 }
 
 /**
- * 網頁應用程式端點：供前端儀表板「🔄 同步雲端 CSV」按鈕觸發
- * 嚴格驗證 ?key=<SYNC_KEY>，且絕不回傳任何持股個資
+ * 網頁應用程式端點：
+ * 1) 預設 (?key=...)：觸發雲端硬碟 CSV 檢查與推送
+ * 2) ?key=...&action=quotes&codes=2330,00878&names=台積電,國泰永續高股息：即時查詢最新台股報價
  */
 function doGet(e) {
   try {
@@ -136,11 +115,27 @@ function doGet(e) {
       return jsonResponse_({ ok: false, error: 'Unauthorized' });
     }
 
+    const action = (e && e.parameter && e.parameter.action) ? String(e.parameter.action).trim() : 'sync';
+
+    if (action === 'quotes') {
+      const codesRaw = (e.parameter.codes || '').split(',').map(s => s.trim()).filter(Boolean);
+      const namesRaw = (e.parameter.names || '').split(',').map(s => s.trim()).filter(Boolean);
+      const quotesResult = fetchTaiwanLiveQuotes_(codesRaw, namesRaw);
+      return jsonResponse_({
+        ok: true,
+        action: 'quotes',
+        fetchedAt: new Date().toISOString(),
+        quotes: quotesResult.quotes,
+        source: quotesResult.source,
+      });
+    }
+
     const forceAll = e && e.parameter && e.parameter.all === '1';
     const result = syncCsvFilesInternal_(forceAll);
 
     return jsonResponse_({
       ok: true,
+      action: 'sync',
       dispatched: result.dispatched,
       fileCount: result.fileCount,
       batchCount: result.batchCount,
@@ -149,9 +144,203 @@ function doGet(e) {
   } catch (err) {
     return jsonResponse_({
       ok: false,
-      error: err && err.message ? err.message : 'Sync failed',
+      error: err && err.message ? err.message : 'Request failed',
     });
   }
+}
+
+function fetchTaiwanLiveQuotes_(codes, names) {
+  const cache = CacheService.getScriptCache();
+  const cacheKey = 'tw_quotes_' + codes.join('_').slice(0, 120) + '_' + names.join('_').slice(0, 80);
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    try {
+      return JSON.parse(cached);
+    } catch (_) {
+      // ignore invalid cache
+    }
+  }
+
+  const quotes = {}; // key: code or name -> { code, name, price, prevClose, changePct, time, source }
+  const wantedCodes = new Set(codes);
+
+  // 若有傳入名稱但尚未對應代號，先嘗試透過 TWSE OpenAPI 找出代號與收盤價
+  let twseOpenMap = null;
+  if (names.length > 0 || wantedCodes.size === 0) {
+    twseOpenMap = fetchTwseOpenApiMap_();
+    for (const nm of names) {
+      const hit = twseOpenMap.byName[nm];
+      if (hit && hit.code) {
+        wantedCodes.add(hit.code);
+      }
+    }
+  }
+
+  const codeList = Array.from(wantedCodes).slice(0, 40);
+
+  // 1. 優先嘗試 TWSE MIS 即時盤中報價（上市 tse + 上櫃 otc）
+  let misHitCount = 0;
+  if (codeList.length > 0) {
+    try {
+      const channels = [];
+      for (const c of codeList) {
+        channels.push('tse_' + c + '.tw');
+        channels.push('otc_' + c + '.tw');
+      }
+      const misUrl = 'https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch=' +
+        encodeURIComponent(channels.join('|')) + '&json=1&delay=0';
+      const resp = UrlFetchApp.fetch(misUrl, {
+        muteHttpExceptions: true,
+        headers: {
+          'User-Agent': 'Mozilla/5.0',
+          'Referer': 'https://mis.twse.com.tw/',
+        },
+      });
+      if (resp.getResponseCode() === 200) {
+        const json = JSON.parse(resp.getContentText());
+        const arr = json && json.msgArray ? json.msgArray : [];
+        for (const item of arr) {
+          const code = String(item.c || '').trim();
+          if (!code) continue;
+          const prevClose = parseNum_(item.y);
+          const lastTrade = parseNum_(item.z);
+          const ask = parseFirstOrderBook_(item.a);
+          const bid = parseFirstOrderBook_(item.b);
+          const price = lastTrade > 0 ? lastTrade : (prevClose > 0 ? prevClose : (bid > 0 ? bid : ask));
+          if (price > 0) {
+            const changePct = prevClose > 0 ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : 0;
+            quotes[code] = {
+              code: code,
+              name: String(item.n || '').trim(),
+              price: price,
+              prevClose: prevClose,
+              changePct: changePct,
+              time: (item.d && item.t) ? (item.d + ' ' + item.t) : '',
+              isRealtime: lastTrade > 0,
+              source: 'TWSE_MIS',
+            };
+            misHitCount++;
+          }
+        }
+      }
+    } catch (_) {
+      // Fallback below
+    }
+  }
+
+  // 2. 針對尚未取得即時價的標的，改用 Yahoo Finance v8 Chart API
+  const missingCodes = codeList.filter(c => !quotes[c]);
+  for (const code of missingCodes) {
+    const yfQuote = fetchYahooQuote_(code + '.TW') || fetchYahooQuote_(code + '.TWO');
+    if (yfQuote) {
+      quotes[code] = yfQuote;
+    }
+  }
+
+  // 3. 最後以 TWSE OpenAPI / TPEX OpenAPI 收盤價補齊剩餘標的
+  const stillMissing = codeList.filter(c => !quotes[c]);
+  if (stillMissing.length > 0) {
+    if (!twseOpenMap) twseOpenMap = fetchTwseOpenApiMap_();
+    for (const code of stillMissing) {
+      const hit = twseOpenMap.byCode[code];
+      if (hit && hit.price > 0) {
+        quotes[code] = hit;
+      }
+    }
+  }
+
+  const out = {
+    quotes: quotes,
+    source: misHitCount > 0 ? 'TWSE_MIS' : 'TWSE_OPENAPI_YAHOO',
+  };
+  try {
+    cache.put(cacheKey, JSON.stringify(out), 30);
+  } catch (_) {}
+  return out;
+}
+
+function fetchYahooQuote_(symbol) {
+  try {
+    const url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + encodeURIComponent(symbol) + '?interval=1d&range=5d';
+    const resp = UrlFetchApp.fetch(url, {
+      muteHttpExceptions: true,
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    if (resp.getResponseCode() !== 200) return null;
+    const data = JSON.parse(resp.getContentText());
+    const meta = data && data.chart && data.chart.result && data.chart.result[0] && data.chart.result[0].meta;
+    if (!meta || !meta.regularMarketPrice) return null;
+    const price = Number(meta.regularMarketPrice);
+    const prevClose = Number(meta.chartPreviousClose || meta.previousClose || price);
+    const changePct = prevClose > 0 ? Number((((price - prevClose) / prevClose) * 100).toFixed(2)) : 0;
+    const cleanCode = symbol.replace(/\.(TW|TWO)$/, '');
+    return {
+      code: cleanCode,
+      name: String(meta.shortName || cleanCode),
+      price: price,
+      prevClose: prevClose,
+      changePct: changePct,
+      time: meta.regularMarketTime ? new Date(meta.regularMarketTime * 1000).toISOString() : '',
+      isRealtime: true,
+      source: 'YAHOO',
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function fetchTwseOpenApiMap_() {
+  const byCode = {};
+  const byName = {};
+  const endpoints = [
+    { url: 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL', type: 'TWSE' },
+    { url: 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes', type: 'TPEX' },
+  ];
+
+  for (const ep of endpoints) {
+    try {
+      const resp = UrlFetchApp.fetch(ep.url, { muteHttpExceptions: true });
+      if (resp.getResponseCode() !== 200) continue;
+      const rows = JSON.parse(resp.getContentText());
+      if (!Array.isArray(rows)) continue;
+      for (const r of rows) {
+        const code = String(r.Code || r.SecuritiesCompanyCode || '').trim();
+        const name = String(r.Name || r.CompanyName || '').trim();
+        const price = parseNum_(r.ClosingPrice || r.Close);
+        if (!code || price <= 0) continue;
+        const changeVal = parseNum_(r.Change);
+        const prevClose = price - changeVal;
+        const changePct = prevClose > 0 ? Number(((changeVal / prevClose) * 100).toFixed(2)) : 0;
+        const entry = {
+          code: code,
+          name: name,
+          price: price,
+          prevClose: prevClose,
+          changePct: changePct,
+          time: String(r.Date || ''),
+          isRealtime: false,
+          source: ep.type,
+        };
+        byCode[code] = entry;
+        if (name) byName[name] = entry;
+      }
+    } catch (_) {}
+  }
+  return { byCode: byCode, byName: byName };
+}
+
+function parseFirstOrderBook_(bookStr) {
+  if (!bookStr) return 0;
+  const first = String(bookStr).split('_')[0];
+  return parseNum_(first);
+}
+
+function parseNum_(val) {
+  if (val === null || val === undefined) return 0;
+  const s = String(val).replace(/,/g, '').trim();
+  if (!s || s === '-' || s === '--') return 0;
+  const n = parseFloat(s);
+  return isNaN(n) ? 0 : n;
 }
 
 function jsonResponse_(obj) {
@@ -209,10 +398,8 @@ function syncCsvFilesInternal_(forceAll) {
     return { dispatched: false, fileCount: 0, batchCount: 0 };
   }
 
-  // 依檔名由舊到新排序
   pendingFiles.sort((a, b) => a.name.localeCompare(b.name));
 
-  // 依大小分批，每批 < 40KB
   const batches = [];
   let currentBatch = [];
   let currentBytes = 0;
@@ -280,7 +467,6 @@ function syncCsvFilesInternal_(forceAll) {
       pushedSet.add(f.id);
     }
 
-    // 多批推送之間稍作間隔，確保 GitHub Actions 依序排隊
     if (b < batches.length - 1) {
       Utilities.sleep(1500);
     }
