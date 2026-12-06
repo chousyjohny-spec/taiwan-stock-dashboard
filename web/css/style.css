@@ -415,7 +415,7 @@ body {
 /* KPI Grid */
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 16px;
 }
@@ -663,6 +663,24 @@ body {
 .badge-reduce { background: #ecfdf5; color: #059669; }
 .badge-exit { background: #f1f5f9; color: #475569; }
 .badge-hold { background: #f1f5f9; color: #334155; border: 1px solid #e2e8f0; }
+
+.div-pill {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  background: #eff6ff;
+  color: #1e40af;
+  border: 1px solid #bfdbfe;
+}
+
+.div-pill.none {
+  background: #f1f5f9;
+  color: #64748b;
+  border-color: #e2e8f0;
+}
 
 .diff-badges {
   display: flex;
