@@ -111,7 +111,7 @@
 
     <div id="sync-banner" class="sync-banner hidden" role="status"></div>
 
-    <!-- 5 張 KPI 卡片 -->
+    <!-- 6 張 KPI 卡片 -->
     <section class="kpi-grid" aria-label="核心績效指標">
       <article class="kpi-card">
         <div class="kpi-label">總預估現值</div>
@@ -129,6 +129,12 @@
         <div class="kpi-label">總預估損益 / 報酬率</div>
         <div id="kpi-pnl" class="kpi-value tabular">-</div>
         <div id="kpi-return" class="kpi-sub tabular">-</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">預估年領股利（近4季） / 殖利率</div>
+        <div id="kpi-dividend" class="kpi-value tabular">-</div>
+        <div id="kpi-dividend-sub" class="kpi-sub tabular">-</div>
       </article>
 
       <article class="kpi-card">
@@ -210,6 +216,8 @@
                 <th class="num">佔比</th>
                 <th class="num">預估損益</th>
                 <th class="num">報酬率</th>
+                <th class="num">近4季年領股利</th>
+                <th class="num">殖利率</th>
               </tr>
             </thead>
             <tbody></tbody>
@@ -252,6 +260,9 @@
                 <th class="num" data-sort="cost">付出成本</th>
                 <th class="num" data-sort="estPnL">預估損益</th>
                 <th class="num" data-sort="returnRate">報酬率</th>
+                <th class="num" data-sort="dps">近4季每股股利</th>
+                <th class="num" data-sort="annualDividend">預估年領股利</th>
+                <th class="num" data-sort="yieldOnMarket">股息殖利率</th>
                 <th class="num" data-sort="weight">佔比</th>
               </tr>
             </thead>
@@ -325,6 +336,8 @@
                 <th class="num">預估現值</th>
                 <th class="num">預估損益</th>
                 <th class="num">報酬率</th>
+                <th class="num">近4季年領股利</th>
+                <th class="num">殖利率</th>
               </tr>
             </thead>
             <tbody></tbody>
