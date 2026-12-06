@@ -23,6 +23,8 @@ const STOCK_NAME_TO_CODE = {
   '台積電': '2330',
   '敦陽科': '2480',
   '元大台灣高息低波': '00713',
+  '主動群益台灣強棒': '00982A',
+  '華城': '1519',
 };
 
 const state = {
@@ -140,6 +142,7 @@ function inferAccount(snap) {
   if (snap.account) return snap.account;
   if (/鉅亨|基金|anue/i.test(snap.fileName || '')) return '鉅亨買基金';
   if (/元大|yuanta/i.test(snap.fileName || '')) return '元大證券';
+  if (/凱基|kgi/i.test(snap.fileName || '')) return '凱基證券';
   return '證券台股';
 }
 
