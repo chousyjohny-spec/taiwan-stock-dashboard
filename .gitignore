@@ -1,0 +1,9 @@
+# 禁止任何明文 CSV 或本地敏感設定進入版控
+*.csv
+*.CSV
+.env
+.env.*
+node_modules/
+downloads/
+.DS_Store
+Thumbs.db
