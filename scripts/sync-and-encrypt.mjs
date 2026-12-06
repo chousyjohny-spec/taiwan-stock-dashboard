@@ -299,6 +299,7 @@ function parseBrokerCsv(csvText, fileName, modifiedTime) {
     returnRate: findHeaderIndex(headers, ['報酬率', '獲利率', '損益率'], 9),
     currency: findHeaderIndex(headers, ['幣別'], 10),
     account: findHeaderIndex(headers, ['帳戶別', '帳戶', '券商'], -1),
+    code: findHeaderIndex(headers, ['股票代碼', '股票代號', '證券代號', '代號', '代碼'], -1),
   };
 
   const holdings = [];
@@ -338,7 +339,9 @@ function parseBrokerCsv(csvText, fileName, modifiedTime) {
     }
 
     const explicitAcct = col.account !== -1 && col.account < r.length ? r[col.account] : '';
+    const explicitCode = col.code !== -1 && col.code < r.length ? (r[col.code] || '').trim() : '';
     holdings.push({
+      code: explicitCode,
       name,
       shares,
       totalPnL,
